@@ -1,0 +1,194 @@
+syntax = "proto3";
+package treasury_gateway;
+
+// ============================================================================
+// BLACKBOOK L1 — TREASURY GATEWAY SERVICE (gRPC)
+// ============================================================================
+//
+// Isolated security boundary between `bb-treasury-gateway` (external custody
+// & chain settlement daemon) and BlackBook L1 (this chain).
+//
+// Security:
+//   - Serve behind dedicated mTLS client cert + API key / bearer interceptor.
+//   - Completely isolated from `settlement.proto` (L2↔L1), `validator_relay.proto`
+//     (consensus), and `nft_bridge.proto` (NFTs).
+//
+// Fixed-Point Unit Invariant (zero floating-point drift):
+//   - 1 BB   = 100,000 BB lamports (5 decimals)
+//   - 1 USD  = 1,000,000 micro-USD (6 decimals, native USDC/USDT precision)
+//   - Peg:   $0.10 / BB  =>  1 USD = 10 BB
+//   - Exact integer identity:
+//       1,000,000 micro-USD == 10 * 100,000 BB lamports == 1,000,000 BB lamports
+//       =>  bb_lamports == amount_micro_usd  (1:1 exact integer scaling)
+// ============================================================================
+
+service TreasuryGatewayService {
+    // Idempotent deposit-to-mint RPC.
+    // Keyed strictly on `idempotency_key` (`<chain>:<tx_hash>:<log_index>`).
+    // Mints $BB (usd_amount * 10 => amount_micro_usd BB lamports) to
+    // `recipient_l1_address` inside a single ACID ReDB transaction.
+    // Replaying the same `idempotency_key` returns `already_minted = true`
+    // with the original L1 receipt and mints 0 additional lamports.
+    rpc MintFromDeposit(MintFromDepositRequest) returns (MintFromDepositResponse);
+
+    // Live 1:1 solvency telemetry for Glass Pane & treasury reconciliation.
+    // Returns authoritative L1 total $BB supply, pending burn liability,
+    // and current finalized PoH slot.
+    rpc GetTotalSupply(GetTotalSupplyRequest) returns (GetTotalSupplyResponse);
+
+    // Polling RPC returning finalized L1 burns awaiting external payout on
+    // Solana or EVM (HyperEVM / Base / Ethereum / BSC), each bundled with
+    // its L1-signed Burn Proof (Ed25519 for Solana, secp256k1 ECDSA for EVM).
+    rpc GetPendingBurns(GetPendingBurnsRequest) returns (GetPendingBurnsResponse);
+
+    // Optional streaming push feed of finalized L1 burns with signed Burn Proofs.
+    rpc SubscribeBurns(SubscribeBurnsRequest) returns (stream PendingBurn);
+
+    // Records the external Solana/EVM payout `settlement_tx_hash` back on L1
+    // so the settled burn is marked complete and removed from the pending queue.
+    // Idempotent on `burn_id`.
+    rpc AckBurnSettled(AckBurnSettledRequest) returns (AckBurnSettledResponse);
+}
+
+// ── Shared Enums ──────────────────────────────────────────────────────────────
+
+enum Chain {
+    CHAIN_UNSPECIFIED = 0;
+    CHAIN_SOLANA      = 1;
+    CHAIN_ETHEREUM    = 2;
+    CHAIN_BASE        = 3;
+    CHAIN_HYPEREVM    = 4;
+    CHAIN_BSC         = 5;
+}
+
+enum ProofScheme {
+    PROOF_SCHEME_UNSPECIFIED   = 0;
+    PROOF_SCHEME_ED25519       = 1; // Solana (64-byte Ed25519 signature)
+    PROOF_SCHEME_SECP256K1_EVM = 2; // HyperEVM / Base / Ethereum / BSC (65-byte r||s||v ECDSA)
+}
+
+// ── 1. MintFromDeposit ────────────────────────────────────────────────────────
+
+message MintFromDepositRequest {
+    // Strictly unique idempotency key: "<chain>:<tx_hash>:<log_index>"
+    // e.g. "solana:5xK9...:0" or "base:0xabc...:12"
+    string idempotency_key      = 1;
+    Chain  source_chain         = 2;
+    string source_tx_hash       = 3;
+    uint32 log_index            = 4;
+    // Stablecoin symbol deposited (e.g. "USDC", "USDT").
+    string source_asset         = 5;
+    // External depositor address (bound for audit & anti-front-running).
+    string sender_address       = 6;
+    // BlackBook L1 recipient wallet (base58 Ed25519 pubkey).
+    string recipient_l1_address = 7;
+    // Exact integer micro-USD (1 USD = 1,000,000). Mints equal BB lamports (usd * 10 BB).
+    uint64 amount_micro_usd     = 8;
+    // Finalized confirmations observed by gateway before requesting mint.
+    uint32 confirmations        = 9;
+    // Unix seconds when gateway verified finality.
+    uint64 observed_at_unix     = 10;
+}
+
+message MintFromDepositResponse {
+    bool   ok                             = 1;
+    // True if this `idempotency_key` was already minted earlier (no double-mint).
+    bool   already_minted                 = 2;
+    uint64 minted_bb_lamports             = 3;
+    string l1_tx_id                       = 4;
+    uint64 l1_slot                        = 5;
+    uint64 new_recipient_balance_lamports = 6;
+    uint64 new_total_supply_lamports      = 7;
+    string error                          = 8;
+}
+
+// ── 2. GetTotalSupply ─────────────────────────────────────────────────────────
+
+message GetTotalSupplyRequest {}
+
+message GetTotalSupplyResponse {
+    // Authoritative total circulating $BB supply in lamports (1 BB = 100,000).
+    uint64 total_supply_lamports  = 1;
+    // Exact decimal string representation (e.g. "1000000.00000") for UI display.
+    string total_supply_bb        = 2;
+    // Sum of finalized L1 burns still awaiting external settlement.
+    uint64 pending_burn_lamports  = 3;
+    uint32 pending_burn_count     = 4;
+    // Current L1 PoH slot and block hash.
+    uint64 l1_slot                = 5;
+    bytes  l1_block_hash          = 6;
+    uint64 timestamp_unix         = 7;
+}
+
+// ── 3. GetPendingBurns / SubscribeBurns ───────────────────────────────────────
+
+message GetPendingBurnsRequest {
+    // Optional chain filter (CHAIN_UNSPECIFIED = return all chains).
+    Chain  destination_chain = 1;
+    // Max number of pending burns to return (0 = server default, e.g. 100).
+    uint32 limit             = 2;
+    // Optional cursor: return burns with `l1_slot >= from_slot`.
+    uint64 from_slot         = 3;
+}
+
+message SubscribeBurnsRequest {
+    // Optional chain filter (CHAIN_UNSPECIFIED = stream all chains).
+    Chain  destination_chain = 1;
+    // Resume stream from this finalized L1 slot (0 = live tip only).
+    uint64 from_slot         = 2;
+}
+
+message BurnProof {
+    ProofScheme scheme            = 1;
+    // 32-byte canonical digest signed by L1 treasury authority.
+    bytes       payload_hash      = 2;
+    // Canonical Borsh (Solana) or ABI-encoded (EVM) payload for on-chain verify.
+    bytes       canonical_payload = 3;
+    // 32-byte Ed25519 pubkey or 33/65-byte secp256k1 pubkey.
+    bytes       signer_pubkey     = 4;
+    // 64-byte Ed25519 signature or 65-byte secp256k1 (r || s || v) signature.
+    bytes       signature         = 5;
+}
+
+message PendingBurn {
+    // Deterministic L1 burn identifier (idempotency key for AckBurnSettled).
+    string    burn_id             = 1;
+    string    l1_tx_id            = 2;
+    uint64    l1_slot             = 3;
+    uint64    burned_at_unix      = 4;
+    // BlackBook L1 wallet that burned $BB.
+    string    burner_l1_address   = 5;
+    Chain     destination_chain   = 6;
+    // Solana base58 address or EVM 0x-prefixed address.
+    string    destination_address = 7;
+    // Target payout asset (e.g. "USDC", "USDT").
+    string    destination_asset   = 8;
+    // Exact integer $BB lamports burned on L1 (1 BB = 100,000).
+    uint64    burned_bb_lamports  = 9;
+    // Exact integer micro-USD to pay out (1:1 with burned_bb_lamports at $0.10/BB).
+    uint64    payout_micro_usd    = 10;
+    BurnProof proof               = 11;
+}
+
+message GetPendingBurnsResponse {
+    repeated PendingBurn burns   = 1;
+    uint64               l1_slot = 2;
+}
+
+// ── 4. AckBurnSettled ─────────────────────────────────────────────────────────
+
+message AckBurnSettledRequest {
+    string burn_id            = 1;
+    Chain  destination_chain  = 2;
+    string settlement_tx_hash = 3;
+    uint64 settled_micro_usd  = 4;
+    uint64 settled_at_unix    = 5;
+}
+
+message AckBurnSettledResponse {
+    bool   ok            = 1;
+    // True if this `burn_id` was already acknowledged earlier.
+    bool   already_acked = 2;
+    uint64 l1_slot       = 3;
+    string error         = 4;
+}

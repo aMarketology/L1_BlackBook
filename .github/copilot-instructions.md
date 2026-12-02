@@ -173,52 +173,44 @@ endpoints return HTTP 503 (sequencer disabled), but `lock_bb` and `exit` still w
 ## Security Rules
 
 1. **All user input** — decode with proper error returns, never `.unwrap()` on user data.
-2. **Nonce check+insert** — always use DashMap `entry()` API (atomic, no TOCTOU race).
-3. **ReDB writes before DashMap** — persist to disk FIRST, update in-memory cache AFTER.
-4. **Replay protection** — nonce stored in `state.used_nonces: DashMap<String, u64>`.
-5. **Timestamp freshness** — reject transactions older than 60 seconds.
+2. **Signature BEFORE Nonce** — always verify the Ed25519 signature + address binding *before* inserting into `used_nonces`, then atomically insert via DashMap `entry()` AND persist write-through via `state.blockchain.record_used_nonce(&nonce_key, now)`.
+3. **ReDB writes before DashMap** — commit durable single-transaction ReDB state FIRST, update in-memory cache AFTER.
+4. **Replay protection** — nonces live in `state.used_nonces: DashMap<String, u64>` backed by ReDB `USED_NONCES` across restarts.
+5. **Timestamp freshness** — reject transactions outside ±60 seconds (±120s where specified).
 6. **Rate limiting** — `NetworkThrottler.max_per_window = 10` per wallet per window.
 
 ---
 
-## L2 Settlement Flow
+## Universal Rollup Hub & L2 1:1 Lock-Only Settlement (`L2` / `L3` / `L5`)
 
-```
-L2 bets → Dealer aggregates → settle_market_and_generate_root(winners)
-→ SHA-256 sorted-pair Merkle tree → 32-byte root
-→ POST /escrow/submit-state-root (L2 sequencer signed)
-→ Users withdraw via POST /escrow/withdraw (with Merkle proof)
-```
-
-Merkle leaf: `SHA256(address_utf8 || payout_u64_le)`
-Merkle combine: `SHA256(min(a,b) || max(a,b))` (sorted to be deterministic)
-
----
-
-## Universal Rollup Hub (L2 / L3 / L5)
-
-URL shape: `/rollup/:rollup_id/<action>` where `:rollup_id` is `"L2"`, `"L3"`, or `"L5"`.
+Legacy `/escrow/*` HTTP endpoints and per-contest gRPC escrow RPCs are **retired** (`escrow_depositors`, `escrow_depositors_by_contest`, and `l5_state_roots` ReDB tables deleted on startup). All L2 custody flows run strictly through `/rollup/:rollup_id/*` against the per-rollup Vault PDA (`L2` = `3Qr2fpeQd6mzJhuLeC1dFJnkrfxQ6u318ARd9rYUtLAW`):
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /rollup/:rollup_id/lock_bb` | User locks $BB into the per-rollup vault PDA |
-| `GET  /rollup/:rollup_id/locks/:lock_id` | Sequencer reads a lock record |
-| `POST /rollup/:rollup_id/locks/:lock_id/consume` | Sequencer marks lock as spent |
-| `POST /rollup/:rollup_id/submit_root` | Sequencer anchors a new Merkle state root |
-| `POST /rollup/:rollup_id/exit` | User exits assets back to L1 with Merkle proof |
+| `POST /rollup/:rollup_id/lock_bb` | User atomically locks `$BB` into vault PDA (`atomic_rollup_lock_bb`, `100M BB` cap) |
+| `GET  /rollup/:rollup_id/locks/:lock_id` | Sequencer reads lock record (`consumed`, `bb_lamports`, `creator_address`) |
+| `GET  /rollup/:rollup_id/locks/creator/:address` | Wallet lists locks created by `address` |
+| `POST /rollup/:rollup_id/locks/:lock_id/consume` | Sequencer marks lock consumed (`409 Conflict` on replay) |
+| `POST /rollup/:rollup_id/submit_root` | Sequencer anchors monotonic cumulative Borsh Merkle state root |
+| `GET  /rollup/:rollup_id/roots/latest` | Latest anchored `batch_id` + `merkle_root` |
+| `POST /rollup/:rollup_id/settle_payouts` | Sequencer pushes 0-tick direct L1 payouts for resolved market winners |
+| `POST /rollup/:rollup_id/exit` | User exits cumulative proven balance back to L1 with Borsh Merkle proof |
 
-**Canonical Merkle leaf encoding (sequencer must match exactly):**
-```
-BB leaf:   SHA-256( "{rollup_id}:BB:{address}:{balance_lamports}" )
-NFT leaf:  SHA-256( "{rollup_id}:NFT:{collection_id}:{token_id}:{owner}:{metadata_hash}" )
-```
+**Canonical Borsh Merkle Leaf Encoding (sequencer MUST match byte-for-byte):**
+- **BB leaf:** `hex(SHA-256(borsh(BbClaimLeaf { rollup_id: &str, token: "BB", address: [u8; 32], lamports: u64 })))`
+- **NFT leaf:** `hex(SHA-256(borsh(NftClaimLeaf { rollup_id: &str, token: "NFT", collection_id: &str, token_id: &str, owner: [u8; 32], metadata_hash: &str })))`
+- **Internal node:** `hash_pair(a, b) = hex(SHA-256(min(a, b) || max(a, b)))` over 64-char lowercase ASCII hex strings; odd trailing node promoted unchanged.
 
-**Exit `asset_type`**: `"BB"` releases lamports from vault → user. `"NFT"` calls `nft_bridge::put_nft()` to mint on L1.
+**Cumulative Watermark (`atomic_rollup_bb_exit`):**
+- `ROLLUP_CONSUMED_EXITS` key for BB: `SHA-256("{rollup_id}:BB:{address_lowercase}") -> u64` (`already_withdrawn_lamports`).
+- Pays strictly `withdrawable = proven_lamports - already_withdrawn` in one atomic ReDB write transaction (shared across `settle_payouts` and `/exit`, making double-withdrawal impossible).
 
-**ReDB tables:**
-- `ROLLUP_STATE_ROOTS: &str → &[u8]` — key: `"{rollup_id}:{batch_id:020}"` (zero-padded monotonic)
-- `ROLLUP_CONSUMED_EXITS: &str → u64` — key: `SHA256("{rollup_id}:{batch_id}:{asset_type}:{address|collection:token}")` — permanent double-spend seal
-- `ROLLUP_LOCKS: &str → &[u8]` — key: lock UUID → `RollupLockRecord` JSON
+**ReDB tables (`blockchain.redb`):**
+- `ROLLUP_LIQUIDITY_LOCKS: &str → &str` — `lock_id` → `RollupLiquidityLock` JSON
+- `ROLLUP_TOTAL_LOCKED: &str → u64` — `rollup_id` → cumulative locked lamports
+- `ROLLUP_STATE_ROOTS: &str → &[u8]` — `"{rollup_id}:{batch_id:020}"` → 32-byte root
+- `ROLLUP_CONSUMED_EXITS: &[u8; 32] → u64` — SHA-256 watermark key → cumulative withdrawn lamports
+- `USED_NONCES: &str → u64` — durable replay-nonce store
 
 **AppState field:** `authorized_sequencers: Arc<DashMap<String, String>>` maps `rollup_id` → 64-char hex pubkey.
 

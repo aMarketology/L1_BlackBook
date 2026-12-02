@@ -112,6 +112,9 @@ struct SplTokenInfo {
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct UiTokenAmount {
+    /// Exact integer raw token units (e.g. "1000000" for 1.000000 USDC/USDT).
+    #[serde(default)]
+    amount: Option<String>,
     ui_amount: Option<f64>,
 }
 
@@ -147,8 +150,27 @@ struct SolTxBody {
     message: SolTxMessage,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SolTxMessage {
+    #[serde(default)]
+    account_keys: Vec<SolAccountKey>,
     instructions: Vec<SolRawInstruction>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SolAccountKey {
+    Pubkey(String),
+    Parsed { pubkey: String },
+}
+
+impl SolAccountKey {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Pubkey(s) => s.as_str(),
+            Self::Parsed { pubkey } => pubkey.as_str(),
+        }
+    }
 }
 /// A single instruction deserialized loosely.
 /// Parsed instructions (SPL token etc) have no `data` field — we ignore them.
@@ -187,10 +209,15 @@ struct ProgramAccountBody {
 /// Stripped result of a successful on-chain verification.
 pub struct VerifiedDeposit {
     pub asset: String,
+    /// Exact integer 6-decimal micro-units received by the custody vault.
+    pub amount_micro: u64,
     pub amount: f64,
     /// L1 BB wallet decoded from a Mayan `customPayload` embedded in the transaction.
     /// `None` if no valid 0xBB01 payload was found in any instruction of this tx.
     pub mayan_wallet: Option<String>,
+    /// Verified Solana sender / token-authority wallet (32-byte Ed25519 base58) for
+    /// binding unattributed deposits so third parties cannot front-run `/deposit/claim`.
+    pub sender_wallet: Option<String>,
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -481,7 +508,7 @@ impl CustodyWatcher {
             Ok(v) => v,
             Err(_) => return, // not a stablecoin transfer to the custody wallet
         };
-        let micro = (verified.amount * crate::svm::USDC_UNIT as f64).round() as u64;
+        let micro = verified.amount_micro;
         if micro == 0 { return; }
 
         let now = std::time::SystemTime::now()
@@ -554,6 +581,7 @@ impl CustodyWatcher {
             amount_micro_stablecoin: micro,
             observed_at: now,
             claimed_by: None,
+            sender_address: verified.sender_wallet,
         };
         match self.blockchain.write_unattributed_deposit(&unattributed) {
             Ok(_) => warn!(
@@ -602,23 +630,31 @@ impl CustodyWatcher {
             return Err(format!("Already '{}'", record.status));
         }
 
-        // ── On-chain verification ─────────────────────────────────────────
+        // ── On-chain verification (strict integer micro-units, zero float skim) ─
         let verified = self.verify_transaction(tx_hash).await?;
 
-        // Amount must match within 1% tolerance (or $0.01 minimum)
-        let record_amount = record.amount_micro_stablecoin as f64 / crate::svm::USDC_UNIT as f64;
-        let tolerance = (record_amount * 0.01_f64).max(0.01);
-        if (verified.amount - record_amount).abs() > tolerance {
-            return Err(format!(
-                "Amount mismatch: claimed {:.2} but chain shows {:.2} {}",
-                record_amount, verified.amount, verified.asset
-            ));
-        }
         if verified.asset != record.asset {
             return Err(format!(
                 "Asset mismatch: claimed {} but chain shows {}",
                 record.asset, verified.asset
             ));
+        }
+        // Reject any attempt to claim more than arrived on-chain, or >1% variance
+        let tolerance_micro = (record.amount_micro_stablecoin / 100).max(10_000);
+        if record.amount_micro_stablecoin > verified.amount_micro
+            || verified.amount_micro.abs_diff(record.amount_micro_stablecoin) > tolerance_micro
+        {
+            return Err(format!(
+                "Amount mismatch: claimed {} micro-{} but chain delivered {} micro-{}",
+                record.amount_micro_stablecoin, record.asset, verified.amount_micro, verified.asset
+            ));
+        }
+
+        // Always mint strictly from the exact on-chain integer received amount
+        let exact_micro = verified.amount_micro;
+        let exact_bb_lamports = crate::svm::types::micro_stable_to_bb_lamports(exact_micro);
+        if exact_bb_lamports == 0 {
+            return Err("Verified on-chain amount too small to mint BB lamports".to_string());
         }
 
         // ── Single-txn ACID mint + deposit approval + processed seal ──────
@@ -627,6 +663,8 @@ impl CustodyWatcher {
             .unwrap_or_default()
             .as_secs();
         let mut updated = record.clone();
+        updated.amount_micro_stablecoin = exact_micro;
+        updated.bb_lamports = exact_bb_lamports;
         updated.status = "approved".to_string();
         updated.approved_at = Some(now);
 
@@ -634,7 +672,7 @@ impl CustodyWatcher {
         self.blockchain.atomic_mint_bridge_deposit(
             tx_hash,
             &record.wallet_address,
-            record.bb_lamports,
+            exact_bb_lamports,
             &mint_tx_id,
             Some(&updated),
             false,
@@ -648,7 +686,7 @@ impl CustodyWatcher {
                 from: "DEPOSIT_GATEWAY".to_string(),
                 timestamp: now,
                 data: TxData::DepositUsdt {
-                    usdt_amount: record.amount_micro_stablecoin,
+                    usdt_amount: exact_micro,
                     external_tx_hash: Some(tx_hash.to_string()),
                 },
                 signature: "auto_verified".to_string(),
@@ -658,20 +696,20 @@ impl CustodyWatcher {
         }
 
         info!("✅ Auto-approved: {:.6} {} → {:.5} BB for {} (ext_tx: {})",
-            record.amount_micro_stablecoin as f64 / crate::svm::USDC_UNIT as f64,
+            exact_micro as f64 / crate::svm::USDC_UNIT as f64,
             record.asset,
-            record.bb_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64,
+            exact_bb_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64,
             &record.wallet_address[..8.min(record.wallet_address.len())],
             &tx_hash[..16.min(tx_hash.len())]);
 
-        Ok(record.bb_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64)
+        Ok(exact_bb_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64)
     }
 
     /// Fetch and verify a specific Solana transaction, returning the asset and
-    /// amount of stablecoin received by the custody wallet.
+    /// exact integer micro-units of stablecoin received by the custody wallet.
     ///
     /// Also scans every instruction (outer + CPI) for a Mayan `customPayload`
-    /// `[0xBB, 0x01, <32-byte pubkey>]` and returns it in `mayan_wallet`.
+    /// `[0xBB, 0x01, <32-byte pubkey>]` and extracts the sender wallet.
     pub async fn verify_transaction(&self, tx_sig: &str) -> Result<VerifiedDeposit, String> {
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1,
@@ -687,52 +725,109 @@ impl CustodyWatcher {
         });
         let resp: RpcEnvelope<SolanaTx> = self.rpc_call(body).await?;
         let tx = resp.result.ok_or("Transaction not found (not yet finalized?)")?;
-        let meta = tx.meta.ok_or("Transaction has no metadata")?;
+        Self::extract_verified_solana_deposit(
+            &tx,
+            &self.custody_address,
+            &self.usdc_mint,
+            &self.usdt_mint,
+        )
+    }
+
+    /// Pure deterministic parser for a finalized Solana `getTransaction` payload.
+    fn extract_verified_solana_deposit(
+        tx: &SolanaTx,
+        custody_address: &str,
+        usdc_mint: &str,
+        usdt_mint: &str,
+    ) -> Result<VerifiedDeposit, String> {
+        let meta = tx.meta.as_ref().ok_or("Transaction has no metadata")?;
         if meta.err.is_some() {
             return Err("Transaction failed on-chain".to_string());
         }
 
-        let pre  = meta.pre_token_balances.as_deref().unwrap_or_default();
+        let pre = meta.pre_token_balances.as_deref().unwrap_or_default();
         let post = meta.post_token_balances.as_deref().unwrap_or_default();
 
-        // Find the custody wallet's incoming balance change for USDC or USDT
-        let mut found: Option<VerifiedDeposit> = None;
+        // Find the custody wallet's incoming integer balance change for USDC or USDT
+        let mut found: Option<(String, String, u64)> = None;
         for post_entry in post {
             let owner = match &post_entry.owner { Some(o) => o.as_str(), None => continue };
-            if owner != self.custody_address { continue; }
+            if owner != custody_address { continue; }
 
-            let asset = if post_entry.mint == self.usdc_mint { "USDC" }
-                else if post_entry.mint == self.usdt_mint   { "USDT" }
+            let asset = if post_entry.mint == usdc_mint { "USDC" }
+                else if post_entry.mint == usdt_mint   { "USDT" }
                 else { continue };
 
-            let post_amount = post_entry.ui_token_amount.ui_amount.unwrap_or(0.0);
-            let pre_amount  = pre.iter()
-                .find(|p| p.account_index == post_entry.account_index)
-                .and_then(|p| p.ui_token_amount.ui_amount)
-                .unwrap_or(0.0);
+            let post_raw: u64 = post_entry
+                .ui_token_amount
+                .amount
+                .as_deref()
+                .ok_or("Missing integer uiTokenAmount.amount in postTokenBalances")?
+                .parse::<u64>()
+                .map_err(|_| "Invalid integer uiTokenAmount.amount in postTokenBalances")?;
 
-            let received = post_amount - pre_amount;
-            if received > 0.0 {
-                found = Some(VerifiedDeposit {
-                    asset: asset.to_string(),
-                    amount: received,
-                    mayan_wallet: None, // filled below
-                });
+            let pre_raw: u64 = match pre.iter().find(|p| p.account_index == post_entry.account_index) {
+                Some(p) => p
+                    .ui_token_amount
+                    .amount
+                    .as_deref()
+                    .ok_or("Missing integer uiTokenAmount.amount in preTokenBalances")?
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid integer uiTokenAmount.amount in preTokenBalances")?,
+                None => 0u64,
+            };
+
+            if post_raw > pre_raw {
+                found = Some((asset.to_string(), post_entry.mint.clone(), post_raw - pre_raw));
                 break;
             }
         }
 
-        let mut deposit = found.ok_or_else(|| {
+        let (asset, matched_mint, received_micro) = found.ok_or_else(|| {
             "No incoming USDC/USDT transfer to custody wallet found in this transaction".to_string()
         })?;
 
-        // ── Scan every instruction for Mayan customPayload [0xBB, 0x01, <pubkey>] ──
-        deposit.mayan_wallet = Self::scan_tx_instructions_for_mayan_payload(
+        // Identify the sender wallet: prefer the SPL token owner whose balance of `matched_mint`
+        // decreased in this tx, falling back to `message.accountKeys[0]` (fee payer).
+        let mut sender_wallet: Option<String> = pre.iter().find_map(|pre_entry| {
+            if pre_entry.mint != matched_mint { return None; }
+            let owner = pre_entry.owner.as_deref()?;
+            if owner == custody_address { return None; }
+            let pre_amt = pre_entry.ui_token_amount.amount.as_deref()?.parse::<u64>().ok()?;
+            let post_amt = post
+                .iter()
+                .find(| q | q.account_index == pre_entry.account_index)
+                .and_then(|q| q.ui_token_amount.amount.as_deref())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if pre_amt > post_amt && bs58::decode(owner).into_vec().map(|v| v.len() == 32).unwrap_or(false) {
+                Some(owner.to_string())
+            } else {
+                None
+            }
+        });
+        if sender_wallet.is_none() {
+            sender_wallet = tx
+                .transaction
+                .as_ref()
+                .and_then(|b| b.message.account_keys.first())
+                .map(|k| k.as_str())
+                .filter(|addr| *addr != custody_address && bs58::decode(addr).into_vec().map(|v| v.len() == 32).unwrap_or(false))
+                .map(|s| s.to_string());
+        }
+
+        let mayan_wallet = Self::scan_tx_instructions_for_mayan_payload(
             tx.transaction.as_ref(),
             meta.inner_instructions.as_deref(),
         );
 
-        Ok(deposit)
+        Ok(VerifiedDeposit {
+            asset,
+            amount_micro: received_micro,
+            amount: received_micro as f64 / crate::svm::USDC_UNIT as f64,
+            mayan_wallet,
+            sender_wallet,
+        })
     }
 
     /// Scan all outer instructions and CPI inner instructions for the BlackBook
@@ -797,5 +892,145 @@ impl CustodyWatcher {
             .map_err(|e| format!("HTTP: {}", e))?
             .json::<T>().await
             .map_err(|e| format!("JSON parse: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod solana_watcher_safety_tests {
+    use super::*;
+
+    #[test]
+    fn solana_deposit_parser_uses_exact_integer_amount_and_binds_sender_wallet() {
+        let custody = "EdkcKbgiYRVWMGXKbehfDrAuWUcgd7A6UoJzVg7CYQCT";
+        let sender = "8uZS3UiPyAdVwV8DndnEjrSH75mTAeba9JGreKLY24B2";
+        let wrong_mint = "So11111111111111111111111111111111111111112";
+
+        // 1. Exact integer delta (100_000_005 micro-USDC), ignoring float rounding
+        let tx_ok: SolanaTx = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "err": null,
+                "preTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": USDC_MINT,
+                        "owner": sender,
+                        "uiTokenAmount": { "amount": "500000000", "uiAmount": 500.0 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": USDC_MINT,
+                        "owner": custody,
+                        "uiTokenAmount": { "amount": "10000000", "uiAmount": 10.0 }
+                    }
+                ],
+                "postTokenBalances": [
+                    {
+                        "accountIndex": 1,
+                        "mint": USDC_MINT,
+                        "owner": sender,
+                        "uiTokenAmount": { "amount": "399999995", "uiAmount": 400.0 }
+                    },
+                    {
+                        "accountIndex": 2,
+                        "mint": USDC_MINT,
+                        "owner": custody,
+                        "uiTokenAmount": { "amount": "110000005", "uiAmount": 110.0 }
+                    }
+                ]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [{ "pubkey": sender }],
+                    "instructions": []
+                }
+            }
+        })).unwrap();
+
+        let verified = CustodyWatcher::extract_verified_solana_deposit(&tx_ok, custody, USDC_MINT, USDT_MINT).unwrap();
+        assert_eq!(verified.asset, "USDC");
+        assert_eq!(verified.amount_micro, 100_000_005);
+        assert_eq!(verified.sender_wallet.as_deref(), Some(sender));
+
+        // 2. Wrong token mint MUST be rejected
+        let tx_wrong_mint: SolanaTx = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "err": null,
+                "preTokenBalances": [],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": wrong_mint,
+                    "owner": custody,
+                    "uiTokenAmount": { "amount": "100000000", "uiAmount": 100.0 }
+                }]
+            }
+        })).unwrap();
+        assert!(CustodyWatcher::extract_verified_solana_deposit(&tx_wrong_mint, custody, USDC_MINT, USDT_MINT).is_err());
+
+        // 3. Failed on-chain tx (`meta.err != null`) MUST be rejected
+        let tx_err: SolanaTx = serde_json::from_value(serde_json::json!({
+            "meta": {
+                "err": { "InstructionError": [0, "Custom"] },
+                "preTokenBalances": [],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": USDC_MINT,
+                    "owner": custody,
+                    "uiTokenAmount": { "amount": "100000000", "uiAmount": 100.0 }
+                }]
+            }
+        })).unwrap();
+        assert!(CustodyWatcher::extract_verified_solana_deposit(&tx_err, custody, USDC_MINT, USDT_MINT).is_err());
+    }
+
+    #[test]
+    fn unattributed_deposit_rejects_third_party_frontrun_and_duplicate_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let bc = crate::storage::ConcurrentBlockchain::new(dir.path().to_str().unwrap()).unwrap();
+        let real_sender = "8uZS3UiPyAdVwV8DndnEjrSH75mTAeba9JGreKLY24B2";
+        let attacker = "5hmGhDMUc1vN6qRbPrV8N25JdrW9Y2QG4mbwsoZwjX7J";
+
+        bc.write_unattributed_deposit(&crate::storage::UnattributedDeposit {
+            external_tx_hash: "sol-unattrib-tx-1".into(),
+            asset: "USDC".into(),
+            amount_micro_stablecoin: 5_000_000, // 5 USDC -> 50 BB (5_000_000 lamports)
+            observed_at: 1_700_000_000,
+            claimed_by: None,
+            sender_address: Some(real_sender.into()),
+        }).unwrap();
+
+        let bb_lamports = crate::svm::types::micro_stable_to_bb_lamports(5_000_000);
+
+        // Attacker tries to claim real_sender's unattributed deposit -> MUST fail closed
+        let err = bc.atomic_mint_bridge_deposit(
+            "sol-unattrib-tx-1",
+            attacker,
+            bb_lamports,
+            "mint-attacker",
+            None,
+            true,
+        ).unwrap_err();
+        assert_eq!(err, "sender_mismatch");
+        assert_eq!(bc.get_balance_lamports(attacker), 0);
+
+        // Real sender claims -> succeeds
+        let bal = bc.atomic_mint_bridge_deposit(
+            "sol-unattrib-tx-1",
+            real_sender,
+            bb_lamports,
+            "mint-owner",
+            None,
+            true,
+        ).unwrap();
+        assert_eq!(bal, bb_lamports);
+
+        // Duplicate replay of same tx_hash -> MUST fail closed
+        assert!(bc.atomic_mint_bridge_deposit(
+            "sol-unattrib-tx-1",
+            real_sender,
+            bb_lamports,
+            "mint-replay",
+            None,
+            true,
+        ).is_err());
     }
 }

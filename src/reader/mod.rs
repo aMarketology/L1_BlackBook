@@ -62,14 +62,8 @@ impl ReaderNode {
         block_tx: tokio::sync::broadcast::Sender<crate::poh_blockchain::FinalizedBlock>,
     ) -> Self {
         // Initialize latest_hash from storage (for chain continuity)
-        let latest_hash = match blockchain.latest_block_slot() {
-            Ok(Some(slot)) => {
-                blockchain.load_block(slot)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.hash.clone())
-                    .unwrap_or_else(|| "0".repeat(64))
-            }
+        let latest_hash = match blockchain.recover_chain_tip() {
+            Ok(Some((_slot, hash))) if !hash.is_empty() => hash,
             _ => "0".repeat(64),
         };
 

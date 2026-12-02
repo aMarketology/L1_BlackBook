@@ -49,6 +49,9 @@ pub const TRANSFER_TOPIC: &str =
 /// Both Binance-Peg USDC and USDT have 18 decimals on BSC mainnet.
 const BSC_TOKEN_DECIMALS: u32 = 18;
 
+/// Minimum block confirmations required before a BSC deposit is considered final.
+pub const DEFAULT_BSC_MIN_CONFIRMATIONS: u64 = 15;
+
 /// Maximum block range per eth_getLogs call (BSC public nodes cap at ~5 000 blocks).
 const MAX_LOG_RANGE: u64 = 2_000;
 
@@ -103,7 +106,49 @@ pub struct EthLog {
 /// Stripped result of a receipt-level token transfer verification.
 struct VerifiedTransfer {
     asset: String,
-    amount: f64,
+    /// Exact integer 6-decimal micro-units (`raw_wei / 10^12`).
+    amount_micro: u64,
+}
+
+/// Convert raw 18-decimal BEP-20 token units (`uint256` low 128 bits) to exact
+/// 6-decimal micro-units without floating-point precision loss.
+pub fn raw_bsc_18_to_micro(raw_wei: u128) -> Result<u64, String> {
+    let micro = raw_wei / 1_000_000_000_000u128;
+    u64::try_from(micro).map_err(|_| "BSC deposit amount overflows u64 micro-units".to_string())
+}
+
+/// Validate BSC transaction receipt status (`0x1`) and block confirmations (`>= min_confirmations`).
+pub fn validate_bsc_receipt_finality(
+    status: Option<&str>,
+    receipt_block_hex: Option<&str>,
+    latest_block: u64,
+    min_confirmations: u64,
+) -> Result<u64, String> {
+    match status.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s == "0x1" => {}
+        Some(other) => return Err(format!("BSC transaction failed on-chain (status={other})")),
+        None => return Err("BSC receipt missing status field".to_string()),
+    }
+
+    let block_hex = receipt_block_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "BSC receipt missing blockNumber".to_string())?;
+    let tx_block = u64::from_str_radix(block_hex.trim_start_matches("0x").trim_start_matches("0X"), 16)
+        .map_err(|e| format!("Invalid BSC receipt blockNumber '{block_hex}': {e}"))?;
+
+    if latest_block < tx_block {
+        return Err(format!(
+            "BSC node tip {latest_block} is behind receipt block {tx_block}"
+        ));
+    }
+    let confirmations = latest_block - tx_block;
+    if confirmations < min_confirmations {
+        return Err(format!(
+            "Insufficient BSC confirmations: have {confirmations}, require >= {min_confirmations}"
+        ));
+    }
+    Ok(confirmations)
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -191,6 +236,13 @@ impl BscWatcher {
 
     // ── Poll cycle ────────────────────────────────────────────────────────────
 
+    fn min_confirmations() -> u64 {
+        std::env::var("BSC_MIN_CONFIRMATIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_BSC_MIN_CONFIRMATIONS)
+    }
+
     async fn poll_once(&self) {
         let latest = match self.get_latest_block().await {
             Ok(b) => b,
@@ -200,22 +252,23 @@ impl BscWatcher {
             }
         };
 
+        // Only scan blocks that have reached strict finality (>= min_confirmations)
+        let safe_tip = latest.saturating_sub(Self::min_confirmations());
+
         let from_block = {
             let mut guard = self.last_block.lock().await;
-            let from = guard.unwrap_or(latest.saturating_sub(50));
-            *guard = Some(latest + 1); // advance before scanning so duplicate scans are safe
+            let from = guard.unwrap_or(safe_tip.saturating_sub(50));
+            if from > safe_tip {
+                return;
+            }
+            *guard = Some(safe_tip + 1); // advance before scanning so duplicate scans are safe
             from
         };
 
-        if from_block > latest {
-            // Nothing new yet
-            return;
-        }
-
         // Scan in chunks to stay within RPC block-range limits
         let mut cursor = from_block;
-        while cursor <= latest {
-            let chunk_end = (cursor + MAX_LOG_RANGE - 1).min(latest);
+        while cursor <= safe_tip {
+            let chunk_end = (cursor + MAX_LOG_RANGE - 1).min(safe_tip);
             match self.fetch_transfer_logs(cursor, chunk_end).await {
                 Ok(logs) => {
                     if !logs.is_empty() {
@@ -238,9 +291,7 @@ impl BscWatcher {
         }
 
         // Scan the BlackBook Bridge contract for non-custodial UsdcDeposited events.
-        // The l1Wallet is embedded directly in the event — no /deposit/request HTTP
-        // call is required on this path (fully non-custodial).
-        self.scan_bridge_contract_deposits(from_block, latest).await;
+        self.scan_bridge_contract_deposits(from_block, safe_tip).await;
     }
 
     // ── Bridge contract: non-custodial deposit scanning ───────────────────────
@@ -346,16 +397,26 @@ impl BscWatcher {
             return;
         };
 
+        // Enforce receipt status == 0x1 and >= 15 block confirmations even for bridge events
+        if let Err(e) = self.verify_tx_finality_only(&tx_hash).await {
+            warn!(
+                "⚠️  BSC Bridge event deferred until finalized ({}): {}",
+                &tx_hash[..18.min(tx_hash.len())],
+                e
+            );
+            return;
+        }
+
         // BSC Binance-Peg tokens have 18 decimals; normalise to 6-decimal micro-units
         // then convert to BB lamports via the same integer math as the Solana path.
         if raw_amount == 0 {
             return;
         }
-        let micro_stablecoin = (raw_amount / 1_000_000_000_000u128) as u64; // 18 → 6 dec
+        let micro_stablecoin = match raw_bsc_18_to_micro(raw_amount) {
+            Ok(m) if m > 0 => m,
+            _ => return,
+        };
         let bb_lamports = crate::svm::types::micro_stable_to_bb_lamports(micro_stablecoin);
-        if micro_stablecoin == 0 {
-            return;
-        }
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -501,47 +562,16 @@ impl BscWatcher {
     async fn verify_and_approve_bsc(
         &self,
         tx_hash: &str,
-        log: &EthLog,
+        _log: &EthLog,
     ) -> Result<f64, String> {
-        let record = self
-            .deposit_requests
-            .get(tx_hash)
-            .ok_or("No matching deposit request")?
-            .clone();
-
-        if record.status != "pending" {
-            return Err(format!("Already '{}'", record.status));
-        }
-
-        // Decode the amount from the log data
-        let verified = self.decode_transfer(log)?;
-
-        if verified.asset != record.asset {
-            return Err(format!(
-                "Asset mismatch: declared {} but log shows {}",
-                record.asset, verified.asset
-            ));
-        }
-        let tolerance = (record.amount_micro_stablecoin as f64 / 1_000_000.0 * 0.01_f64).max(0.01);
-        let record_amount = record.amount_micro_stablecoin as f64 / 1_000_000.0;
-        if (verified.amount - record_amount).abs() > tolerance {
-            return Err(format!(
-                "Amount mismatch: declared {:.4} but log shows {:.4} {}",
-                record_amount, verified.amount, verified.asset
-            ));
-        }
-
-        self.mint_and_record(tx_hash, &record).await
+        // Route both WS push logs and polling logs through full receipt + finality verification
+        self.verify_and_approve(tx_hash).await
     }
 
     // ── Public: verify a specific BSC tx hash on-chain ───────────────────────
 
-    /// Verify a BSC transaction by hash, then mint BB and record the deposit.
-    /// Called directly from the HTTP deposit request handler for instant approvals.
-    ///
-    /// Looks up the deposit record by `tx_hash` (must already be in `deposit_requests`),
-    /// fetches `eth_getTransactionReceipt` to confirm the transfer reached the custody
-    /// wallet, then mints BB exactly as the background poller would.
+    /// Verify a BSC transaction by hash (`status == 0x1` and `>= 15` confirmations),
+    /// then mint exact integer BB and record the deposit.
     pub async fn verify_and_approve(&self, tx_hash: &str) -> Result<f64, String> {
         let record = self.deposit_requests.get(tx_hash)
             .ok_or("No matching deposit request")?
@@ -551,30 +581,63 @@ impl BscWatcher {
             return Err(format!("Already '{}'", record.status));
         }
 
-        // Fetch + decode the receipt logs to confirm the transfer
+        // Fetch + decode the receipt logs, enforcing status == 0x1 & >= 15 confirmations
         let verified = self.verify_receipt(tx_hash).await?;
 
-        // Validate declared asset and amount
         if verified.asset != record.asset {
             return Err(format!(
                 "Asset mismatch: declared {} but receipt shows {}",
                 record.asset, verified.asset
             ));
         }
-        let tolerance = (record.amount_micro_stablecoin as f64 / 1_000_000.0 * 0.01_f64).max(0.01);
-        let record_amount = record.amount_micro_stablecoin as f64 / 1_000_000.0;
-        if (verified.amount - record_amount).abs() > tolerance {
+        let tolerance_micro = (record.amount_micro_stablecoin / 100).max(10_000);
+        if record.amount_micro_stablecoin > verified.amount_micro
+            || verified.amount_micro.abs_diff(record.amount_micro_stablecoin) > tolerance_micro
+        {
             return Err(format!(
-                "Amount mismatch: declared {:.4} but receipt shows {:.4}",
-                record_amount, verified.amount
+                "Amount mismatch: declared {} micro-{} but receipt delivered {} micro-{}",
+                record.amount_micro_stablecoin, record.asset, verified.amount_micro, verified.asset
             ));
         }
 
-        self.mint_and_record(tx_hash, &record).await
+        // Mint strictly from the exact on-chain integer received amount
+        let mut exact_record = record;
+        exact_record.amount_micro_stablecoin = verified.amount_micro;
+        exact_record.bb_lamports = crate::svm::types::micro_stable_to_bb_lamports(verified.amount_micro);
+        if exact_record.bb_lamports == 0 {
+            return Err("Verified BSC transfer amount too small to mint BB lamports".to_string());
+        }
+
+        self.mint_and_record(tx_hash, &exact_record).await
     }
 
-    /// Fetch `eth_getTransactionReceipt` and decode the incoming Transfer log for
-    /// our custody wallet. Returns the asset name and human-readable amount.
+    /// Verify receipt `status == 0x1` and `>= min_confirmations` for a BSC tx hash.
+    async fn verify_tx_finality_only(&self, tx_hash: &str) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FinalityReceipt {
+            status: Option<String>,
+            block_number: Option<String>,
+        }
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "method": "eth_getTransactionReceipt",
+            "params": [tx_hash]
+        });
+        let env: RpcEnvelope<FinalityReceipt> = self.rpc_call(body).await?;
+        let receipt = env.result.ok_or("Transaction not found (not yet mined?)")?;
+        let latest = self.get_latest_block().await?;
+        validate_bsc_receipt_finality(
+            receipt.status.as_deref(),
+            receipt.block_number.as_deref(),
+            latest,
+            Self::min_confirmations(),
+        )?;
+        Ok(())
+    }
+
+    /// Fetch `eth_getTransactionReceipt`, enforce `status == 0x1` + `>= 15` block
+    /// confirmations, and decode the exact integer incoming Transfer log for our custody wallet.
     async fn verify_receipt(&self, tx_hash: &str) -> Result<VerifiedTransfer, String> {
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1,
@@ -583,7 +646,10 @@ impl BscWatcher {
         });
 
         #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Receipt {
+            status: Option<String>,
+            block_number: Option<String>,
             logs: Option<Vec<ReceiptLog>>,
         }
         #[derive(serde::Deserialize)]
@@ -595,8 +661,15 @@ impl BscWatcher {
 
         let env: RpcEnvelope<Receipt> = self.rpc_call(body).await?;
         let receipt = env.result.ok_or("Transaction not found (not yet mined?)")?;
-        let logs = receipt.logs.unwrap_or_default();
+        let latest = self.get_latest_block().await?;
+        validate_bsc_receipt_finality(
+            receipt.status.as_deref(),
+            receipt.block_number.as_deref(),
+            latest,
+            Self::min_confirmations(),
+        )?;
 
+        let logs = receipt.logs.unwrap_or_default();
         let to_padded = format!("0x000000000000000000000000{}", self.custody_lower);
 
         for log in &logs {
@@ -608,20 +681,24 @@ impl BscWatcher {
 
             // topics[0] = Transfer sig, topics[2] = to address
             if log.topics.len() < 3 { continue; }
-            if log.topics[0].to_lowercase()
-                != "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef" { continue; }
+            if log.topics[0].to_lowercase() != TRANSFER_TOPIC { continue; }
             if log.topics[2].to_lowercase() != to_padded { continue; }
 
             let hex_data = log.data.trim_start_matches("0x");
             let data_bytes = hex::decode(hex_data)
-                .unwrap_or_default();
+                .map_err(|e| format!("Invalid hex in receipt log data: {e}"))?;
             if data_bytes.len() < 32 { continue; }
+            if data_bytes[0..16].iter().any(|&b| b != 0) {
+                return Err("BSC uint256 transfer amount overflows u128".to_string());
+            }
             let raw = u128::from_be_bytes(
-                data_bytes[16..32].try_into().unwrap_or([0u8; 16])
+                data_bytes[16..32].try_into().map_err(|_| "Amount slice error".to_string())?
             );
-            let divisor = 10u128.pow(BSC_TOKEN_DECIMALS);
-            let amount = raw as f64 / divisor as f64;
-            return Ok(VerifiedTransfer { asset: asset.to_string(), amount });
+            let amount_micro = raw_bsc_18_to_micro(raw)?;
+            if amount_micro == 0 {
+                continue;
+            }
+            return Ok(VerifiedTransfer { asset: asset.to_string(), amount_micro });
         }
         Err("No matching Transfer event to custody wallet found in receipt".to_string())
     }
@@ -674,7 +751,8 @@ impl BscWatcher {
 
     // ── Amount decoding ───────────────────────────────────────────────────────
 
-    /// Decode the uint256 amount from a Transfer log and resolve the asset name.
+    #[allow(dead_code)]
+    /// Decode the exact integer micro-unit amount from a Transfer log and resolve the asset name.
     fn decode_transfer(&self, log: &EthLog) -> Result<VerifiedTransfer, String> {
         // Identify asset by contract address (case-insensitive compare)
         let contract_lower = log.address.to_lowercase();
@@ -686,25 +764,24 @@ impl BscWatcher {
             return Err(format!("Unknown contract: {}", log.address));
         };
 
-        // Bug #4: use hex::decode for bounds-checked binary decode (no string-slice panic)
         let hex_data = log.data.trim_start_matches("0x");
         let data_bytes = hex::decode(hex_data)
             .map_err(|e| format!("Bad hex in log data: {}", e))?;
         if data_bytes.len() < 32 {
             return Err(format!("Transfer data too short: {} bytes (expected ≥32)", data_bytes.len()));
         }
-        // uint256 value is in the first 32 bytes (big-endian); take last 16 bytes as u128
+        if data_bytes[0..16].iter().any(|&b| b != 0) {
+            return Err("BSC uint256 transfer amount overflows u128".to_string());
+        }
         let raw = u128::from_be_bytes(
             data_bytes[16..32].try_into()
                 .map_err(|_| "Amount slice error".to_string())?
         );
 
-        let divisor = 10u128.pow(BSC_TOKEN_DECIMALS);
-        let amount = raw as f64 / divisor as f64;
-
+        let amount_micro = raw_bsc_18_to_micro(raw)?;
         Ok(VerifiedTransfer {
             asset: asset.to_string(),
-            amount,
+            amount_micro,
         })
     }
 
@@ -774,5 +851,37 @@ impl BscWatcher {
             .json::<T>()
             .await
             .map_err(|e| format!("JSON parse: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod bsc_watcher_safety_tests {
+    use super::*;
+
+    #[test]
+    fn bsc_receipt_finality_enforces_status_0x1_and_15_confirmations() {
+        // Reverted tx (`0x0`) rejected even with 100 confirmations
+        let err = validate_bsc_receipt_finality(Some("0x0"), Some("0x100"), 0x200, 15).unwrap_err();
+        assert!(err.contains("failed on-chain"), "{err}");
+
+        // Missing status rejected
+        assert!(validate_bsc_receipt_finality(None, Some("0x100"), 0x200, 15).is_err());
+
+        // Insufficient confirmations (14 < 15) rejected
+        let err = validate_bsc_receipt_finality(Some("0x1"), Some("0x100"), 0x10e, 15).unwrap_err();
+        assert!(err.contains("Insufficient BSC confirmations"), "{err}");
+
+        // Exact 15 confirmations (`0x10f - 0x100 == 15`) accepted
+        let confs = validate_bsc_receipt_finality(Some("0x1"), Some("0x100"), 0x10f, 15).unwrap();
+        assert_eq!(confs, 15);
+    }
+
+    #[test]
+    fn bsc_18_decimal_to_micro_uses_exact_integer_math() {
+        // 123.456789 USDC in 18-dec wei = 123_456_789 * 10^12
+        let wei = 123_456_789u128 * 1_000_000_000_000u128;
+        assert_eq!(raw_bsc_18_to_micro(wei).unwrap(), 123_456_789);
+        // Sub-micro dust truncates down, never inflates up
+        assert_eq!(raw_bsc_18_to_micro(wei + 999_999_999_999u128).unwrap(), 123_456_789);
     }
 }

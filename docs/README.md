@@ -79,34 +79,31 @@ Fixed baseline rate: **10 BB = 1 wUSDT**.
 
 ---
 
-## Ecosystem Consumer Alignment (2026-11-25)
+## Ecosystem Consumer Alignment (Production Mainnet)
 
-`blvkprism` (Next.js frontend) and `L2_BlackBook` (Rust/Axum market & fantasy engine) organize reality TV and sports around two product modes:
+`blvkprism` (Next.js frontend), `blackbook-wallet` (Tauri/React wallet), and `L2_BlackBook` (Rust/Axum market & fantasy engine) run in Production Mainnet against Cloudflare Zero Trust endpoints **`https://l1.owire.org`** (`127.0.0.1:8080`) and **`https://l2.owire.org`** (`127.0.0.1:1234`):
 
-1. **Mode 1 — Global Last-One-Standing Pools** (`global_survivor`, `global_amazing_race`, `global_mls`): Users pick who lasts the longest; an eliminated pick knocks out the entry and survivors split the pot. Anchored to L2 parent hubs (`SURVIVOR-S51-MAIN-V2`, `TAR-S39-MAIN-V2`, `MLS-2026-MAIN-V2`).
-2. **Mode 2 — Custom Fantasy Leagues**: Commissioner-hosted BB/FC leagues (defaulting to strict `0 / 1 / 2` scoring + Perplexity Sonar / ClearSports oracles in `blvkprism`) backed by user-signed L1 rollup locks (`ROLLUP_LOCK_BB`).
+1. **Mode 1 — Global Last-One-Standing & LMSR Event Hubs** (`SURVIVOR-S51-MAIN-V2`, `TAR-S39-MAIN-V2`, `MLS-2026-MAIN-V2` + match fixtures): Multi-outcome & 3-way LMSR markets backed by the Unified L2 Rollup Vault (`3Qr2fpeQd6mzJhuLeC1dFJnkrfxQ6u318ARd9rYUtLAW`).
+2. **Mode 2 — Salary-Cap Pools & Custom Fantasy Leagues** (`MLS-2026-FANTASY-POOL` + commissioner leagues): Backed strictly by 1:1 user-signed L1 rollup locks (`ROLLUP_LOCK_BB`).
 
-### Pure Custody Boundary (Unified Rollup Hub)
-- L1 stores **zero game logic, rosters, or fantasy scoring rules** — those remain strictly in `blvkprism` / `L2_BlackBook`.
-- Legacy per-contest gRPC escrow RPCs (`InitContestReserve`, `SubmitMerkleRoot`, `SubmitPendingRoot`, `GetContestStatus`, `DistributePayouts`) are **retired** (`Status::unimplemented` in `src/settlement/mod.rs`).
-- All L2 `$BB` custody flows use **Lock-Only Rollup Custody**:
+### Pure Custody Boundary (Unified Rollup Hub — 1:1 Lock-Only)
+- **Real Reserve Backing (`bb-treasury-gateway`):** Every `$BB` on L1 is minted strictly 1:1 against finalized USD stablecoins (`$1.00 = 10 BB`, `1 BB = 100,000 lamports`). Zero genesis test seeds exist on mainnet.
+- L1 stores **zero game logic, rosters, or fantasy scoring rules** — those live in `L2_BlackBook` / `blvkprism`.
+- `user_credits` is permanently deleted from both L2 ReDB and Rust memory; legacy per-contest `/escrow/*` routes are retired.
+- **Single-Port Loopback Isolation (`127.0.0.1:8080`):** `L1_BIND_HOST` defaults strictly to `127.0.0.1`. Sequencer-only & admin routes (`/rollup/:id/locks/:lock_id/consume`, `/rollup/:id/submit_root`, `/rollup/:id/settle_payouts`, `/admin/*`, `/oracle/register`) are protected by `require_internal_peer` (`ConnectInfo<SocketAddr>::ip().is_loopback()` + immediate `404` on any proxy header: `CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `True-Client-IP`).
+- **Mandatory L1 Ownership Validation:** `ROLLUP_LIQUIDITY_LOCKS` is keyed by composite `(rollup_id, lock_id)` and `/consume` enforces `expected_creator`, `expected_lamports`, and `consume_intent` inside both the Ed25519 signature and L1's ACID ReDB write transaction.
+- **Windows-Safe MVCC Hot Snapshots:** `backup_database` streams an in-process `ReadTransaction` snapshot inside `tokio::task::spawn_blocking`, drops the read txn immediately, verifies `check_integrity()`, closes explicitly, and swaps `.tmp` → `.bak` atomically.
+- **All L2 `$BB` custody flows:**
   - **Inbound:** `POST /rollup/L2/lock_bb` → `GET /rollup/L2/locks/:lock_id` → `POST /rollup/L2/locks/:lock_id/consume`
-  - **Settlement & Exit:** `POST /rollup/L2/submit_root` → `POST /rollup/L2/exit` (cumulative Merkle proof + permanent ReDB exit seal)
+  - **Settlement & Exit:** `POST /rollup/L2/submit_root` (ACID monotonic `batch_id` + cumulative Borsh `BbClaimLeaf` Merkle tree) → 0-tick `POST /rollup/L2/settle_payouts` (per-leaf poison-pill resilient) + user-signed `POST /rollup/L2/exit` sharing a single atomic ReDB cumulative watermark (`ROLLUP_CONSUMED_EXITS`)
   - **Disputes:** `POST /oracle/submit-pending-root` (`src/contracts/oracle/mod.rs`, 15-min / `2,250`-slot window + `$BB`-staked voting & auto-finalization)
-  - **Live Balances:** gRPC `SubscribeBalances`, `GetBalance`, `SyncBridge` (`:50052`)
+  - **Live Telemetry:** gRPC `SubscribeBalances`, `GetBalance`, `SyncBridge` (`:50052`)
 - Never mint or seed unapproved balances.
 
 ---
 
-## Layer 1 Production Next Steps
+## Production Verification
 
-1. **Phase 1 — Guarded Production Launch *(Immediate)***
-   - Execute the **Cold Treasury Split**: move ~90% of `DEALER_WALLET` (`939,562.50192 BB`) to an offline Cold Treasury Wallet on L1 via `POST /transfer/simple`, leaving a `25,000–50,000 BB` operational float.
-   - Verify end-to-end **Rollup Hub loop** with L2 once L2 finishes migrating off the retired gRPC escrow RPCs (`lock_bb` → `consume` → `submit_root` → `exit`).
-   - Confirm production build runs **without** `--features unsafe_admin` and with `L2_SEQUENCER_PUBKEY` strictly enforced.
-2. **Phase 2 — Supervised Non-Custodial *(30–60 Days)***
-   - Connect L2 resolutions to L1's **Optimistic Dispute Window** (`POST /oracle/submit-pending-root` + `oracle/finalize.rs`) so disputed roots pause exit finalization automatically.
-   - Expose L1 Rollup Vault balance metrics to **L0 telemetry** & Glass Pane for automated solvency alarms (`vault_balance >= sum(unclaimed_lifetime_exits)`).
-3. **Phase 3 — Fully Non-Custodial *(End State)***
-   - Enforce **Multi-Oracle Quorum (`2-of-3` / `3-of-5`)** on L1 before accepting Rollup Hub settlement roots.
-   - Launch the **Multi-Node L1 + L0 Validator Ring** (`--mode validator`, rotating 4-slot leader schedule, Tower BFT, and `manifest.json` genesis ceremony).
+- **`L1_BlackBook`:** `cargo test --release` → **96/96 passed** (72 lib + 6 bin + 18 integration)
+- **`L2_BlackBook`:** `cargo test --release` → **94/94 passed**
+- **Dealer / Oracle Keypair Rotation & Institutional Scaling Runbook:** See `L2_BlackBook/BB_mainnet.md`

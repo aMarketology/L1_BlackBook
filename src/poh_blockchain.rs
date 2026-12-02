@@ -51,7 +51,7 @@ use crate::runtime::{
 };
 use crate::protocol::{Transaction, TxData};
 use crate::svm::runtime::BlackBookSVM;
-use solana_sdk::{hash::Hash as SvmHash, pubkey::Pubkey};
+use solana_sdk::hash::Hash as SvmHash;
 
 // ============================================================================
 // CONSTANTS - TUNED FOR HIGH THROUGHPUT (125K TPS TARGET)
@@ -910,25 +910,12 @@ impl BlockProducer {
         }
     }
 
-    /// Submit a transaction for inclusion in the next block
-    pub fn submit_transaction(&self, tx: Transaction) -> Result<String, String> {
-        // Queue transaction and mix into PoH for ordering
-        let tx_id = tx.hash.clone();
-        
-        {
-            let mut poh = self.poh.write();
-            poh.queue_transaction(tx_id.clone());
-        }
-        
-        {
-            let mut pending = self.pending_txs.write();
-            if pending.len() >= MAX_TXS_PER_BLOCK {
-                return Err("Block full, transaction queued for next block".to_string());
-            }
-            pending.push(tx);
-        }
-        
-        Ok(tx_id)
+    /// Disabled: `BlockProducer` is strictly append-only PoH receipt anchoring.
+    ///
+    /// All state and balance mutations MUST commit synchronously inside ACID ReDB
+    /// write transactions first, then anchor receipts via `record_executed_transaction`.
+    pub fn submit_transaction(&self, _tx: Transaction) -> Result<String, String> {
+        Err("Disabled: BlockProducer is strictly append-only PoH receipt anchoring; commit ACID ReDB first and call record_executed_transaction".to_string())
     }
 
     /// Record an already-executed transaction for inclusion in the next block.
@@ -1117,9 +1104,21 @@ impl BlockProducer {
             }
         }
 
-        // Persist block to ReDB
-        if let Err(e) = self.blockchain.store_block(slot, &block) {
-            error!("Failed to persist block {} to ReDB: {}", slot, e);
+        // Persist to ReDB ONLY when the block carries actual transactions.
+        // Empty 400ms ticks stay in the bounded 1,000-block in-memory cache for
+        // `/poh/block/latest`, while a single 120-byte `METADATA["chain_tip"]`
+        // checkpoint is overwritten every 64 slots (~25.6s) for crash recovery.
+        if block.tx_count > 0 {
+            if let Err(e) = self.blockchain.store_block(slot, &block) {
+                error!("Failed to persist block {} to ReDB: {}", slot, e);
+            }
+        } else {
+            self.blockchain.advance_block_height(slot + 1);
+            if slot % 64 == 0 {
+                if let Err(e) = self.blockchain.save_chain_tip(slot, &block_hash, timestamp) {
+                    warn!("Failed to persist chain_tip checkpoint at slot {}: {}", slot, e);
+                }
+            }
         }
 
         // Update leader schedule
@@ -1128,7 +1127,7 @@ impl BlockProducer {
             schedule.record_slot_production(&self.validator_id, slot);
         }
 
-        // Flush SVM dirty accounts to ReDB for this block
+        // Flush SVM dirty accounts to ReDB for this block (no-op if dirty set is empty)
         {
             if let Ok(mut svm) = self.svm.lock() {
                 match svm.end_of_block() {
@@ -1138,17 +1137,8 @@ impl BlockProducer {
             }
         }
 
-        // Persist slot terminal hash for PoH chaining
-        {
-            use crate::storage::SlotMeta;
-            let meta = SlotMeta { slot, terminal_hash: block_hash.clone() };
-            if let Err(e) = self.blockchain.save_slot_meta(slot, &meta) {
-                warn!("Failed to persist SlotMeta for slot {}: {}", slot, e);
-            }
-        }
-
-        // Spawn background GC for orphaned Merkle nodes (non-blocking)
-        {
+        // Periodically GC orphaned Merkle interior nodes (read-first, zero write txn if empty)
+        if slot % 32 == 0 {
             let db_clone = self.blockchain.clone();
             tokio::spawn(async move {
                 if let Err(e) = db_clone.gc_merkle_nodes(slot) {
@@ -1173,141 +1163,46 @@ impl BlockProducer {
         Ok(block)
     }
 
-    /// Execute a single transaction using the Two-Tier Vault architecture
-    /// Note: Amounts are in u64 (6 decimals), converted to f64 for storage
+    /// Strictly append-only receipt verification hook.
+    ///
+    /// `BlockProducer` NEVER mints tokens or mutates account balances on its own.
+    /// Every legitimate transaction commits its balance mutations synchronously
+    /// inside an ACID ReDB write transaction before calling `record_executed_transaction`.
     fn execute_transaction(&self, tx: &Transaction) -> Result<(), String> {
         match &tx.data {
-            // ========== Tier 1: USDT → $BB Gateway ==========
-            
             TxData::DepositUsdt { usdt_amount, external_tx_hash } => {
                 let tx_hash = external_tx_hash.as_deref().unwrap_or("internal");
-                info!("Tier1 deposit: {} deposited {} USDT (tx: {})", 
+                info!("PoH receipt (DepositUsdt): {} ({} micro-USDT, tx: {})",
                     tx.from, usdt_amount, &tx_hash[..8.min(tx_hash.len())]);
-                // Credit $BB to user (10 BB per USDT — $0.10/BB) — stay in u64 lamports
-                let bb_amount = usdt_amount.saturating_mul(10); // 10 BB per 1 USDT
-                let lamports = bb_amount.checked_mul(crate::svm::types::LAMPORTS_PER_BB)
-                    .ok_or("Lamport amount overflow")?;
-                self.blockchain.credit_lamports(&tx.from, lamports)
+                Ok(())
             }
-            
-            // ========== Token Transfers ==========
-            
             TxData::TransferBb { to, amount } => {
-                info!("Transfer: {} -> {} ({} $BB)", tx.from, to, amount);
-                {
-                    self.execute_transfer_via_svm(&tx.from, to, *amount)?;
-                    Ok(())
-                }
+                info!("PoH receipt (TransferBb): {} -> {} ({} lamports)", tx.from, to, amount);
+                Ok(())
             }
-
-            // ========== Global Escrow Smart Contract ==========
-
             TxData::EscrowDeposit { amount, escrow_address } => {
-                info!("Escrow deposit: {} locked {} BB → escrow {}", tx.from, amount, &escrow_address[..16.min(escrow_address.len())]);
-                // Already executed by the handler (debit user + credit escrow)
+                info!("PoH receipt (EscrowDeposit): {} locked {} -> {}", tx.from, amount, &escrow_address[..16.min(escrow_address.len())]);
                 Ok(())
             }
-
             TxData::EscrowStateRoot { market_id, merkle_root } => {
-                info!("Escrow state root: market={} root={}…", market_id, &merkle_root[..16.min(merkle_root.len())]);
-                // State root submission — no balance changes, just recorded in PoH
+                info!("PoH receipt (EscrowStateRoot): market={} root={}…", market_id, &merkle_root[..16.min(merkle_root.len())]);
                 Ok(())
             }
-
             TxData::EscrowWithdraw { market_id, amount, escrow_address } => {
-                info!("Escrow withdraw: {} claimed {} BB from market {} (escrow {})", tx.from, amount, market_id, &escrow_address[..16.min(escrow_address.len())]);
-                // Already executed by the handler (debit escrow + credit user)
+                info!("PoH receipt (EscrowWithdraw): {} claimed {} from {} ({})", tx.from, amount, market_id, &escrow_address[..16.min(escrow_address.len())]);
                 Ok(())
             }
-
-            // ========== Vault Gateway — Cross-Chain Bridge ==========
-
             TxData::VaultBurn { bb_burned, wusdt_credited, poh_slot } => {
-                info!("Vault burn: {} destroyed {} BB lamports, credited {} microUSDT (slot {})",
+                info!("PoH receipt (VaultBurn): {} burned {} BB lamports, credited {} microUSDT (slot {})",
                     tx.from, bb_burned, wusdt_credited, poh_slot);
-                // Already executed atomically by burn_handler (debit BB + mint wUSDT + store BurnRecord)
                 Ok(())
             }
-
             TxData::EscrowSweep { contest_id, rake_lamports, treasury_address } => {
-                info!("Escrow sweep: contest={} rake={} lamports → treasury={}",
+                info!("PoH receipt (EscrowSweep): contest={} rake={} lamports -> {}",
                     contest_id, rake_lamports, &treasury_address[..16.min(treasury_address.len())]);
-                // Already executed by sweep task (debit vault + credit treasury + update ContestState)
                 Ok(())
             }
         }
-    }
-
-    // =========================================================================
-    // SVM EXECUTION HELPERS (feature = "svm")
-    // =========================================================================
-
-    /// Execute a $BB transfer through the SVM execution engine.
-    ///
-    /// SVM AccountsDB is the single source of truth — no lazy migration needed.
-    /// `amount` is in $BB units (matching the `TransferBb.amount` field).
-    /// Conversion to lamports happens here — the only place in the call tree.
-    fn execute_transfer_via_svm(
-        &self,
-        from_addr: &str,
-        to_addr: &str,
-        amount_bb: u64,
-    ) -> Result<(), String> {
-        use crate::svm::types::LAMPORTS_PER_BB;
-
-        let svm_guard = self.svm.lock()
-            .map_err(|e| format!("SVM lock poisoned: {e}"))?;
-
-        // --- Address parsing ---
-        let from_pk = Self::legacy_addr_to_pubkey(from_addr)
-            .map_err(|e| format!("Invalid from address: {e}"))?;
-        let to_pk = Self::legacy_addr_to_pubkey(to_addr)
-            .map_err(|e| format!("Invalid to address: {e}"))?;
-
-        // --- Lamport conversion (u64 × u64 — no f64 involved) ---
-        let lamports = amount_bb
-            .checked_mul(LAMPORTS_PER_BB)
-            .ok_or("Transfer amount overflows u64 lamports")?;
-
-        // --- Build transfer request with the slot's current blockhash ---
-        let recent_blockhash = svm_guard.current_blockhash();
-        let req = crate::svm::runtime::TransferRequest {
-            tx_id: format!("bp_{}", uuid_hex()),
-            from: from_pk,
-            to: to_pk,
-            lamports,
-            recent_blockhash,
-        };
-
-        let result = svm_guard.execute_transfer(&req);
-
-        if result.success {
-            tracing::debug!(
-                from = %from_addr,
-                to   = %to_addr,
-                bb   = amount_bb,
-                cu   = result.compute_units_consumed,
-                "SVM transfer executed"
-            );
-            Ok(())
-        } else {
-            Err(result.error
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown SVM error".into()))
-        }
-    }
-
-    /// Deterministically derive a Solana `Pubkey` from a legacy `bb_<hex>` address.
-    ///
-    /// Strategy: strip the `bb_` prefix (if present), then SHA-256 hash the
-    /// raw bytes of the remaining string to produce a stable 32-byte key.
-    /// This is Option A from the migration design doc — explicit, reversible
-    /// via the ADDRESS_MAP table (Phase 3A.3), and collision-free in practice.
-    fn legacy_addr_to_pubkey(addr: &str) -> Result<Pubkey, String> {
-        use sha2::{Sha256, Digest};
-        let stripped = addr.strip_prefix("bb_").unwrap_or(addr);
-        let bytes: [u8; 32] = Sha256::digest(stripped.as_bytes()).into();
-        Ok(Pubkey::new_from_array(bytes))
     }
 
     /// Compute merkle state root incrementally using only dirty/deleted accounts.
@@ -1541,23 +1436,75 @@ pub fn verify_chain(blocks: &[FinalizedBlock]) -> bool {
 }
 
 // ============================================================================
-// INTERNAL UTILITIES
-// ============================================================================
-
-/// Generate a short unique hex string for intra-block transaction IDs.
-fn uuid_hex() -> String {
-    use rand::Rng;
-    let n: u64 = rand::thread_rng().gen();
-    format!("{:016x}", n)
-}
-
-// ============================================================================
 // TESTS
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn block_producer_is_strictly_append_only_and_never_mutates_balances() {
+        let tmp = std::env::temp_dir().join(format!("l1_poh_append_only_{}.redb", uuid::Uuid::new_v4()));
+        let bc = ConcurrentBlockchain::new(tmp.to_str().unwrap()).expect("temp redb");
+        let current_slot = Arc::new(AtomicU64::new(0));
+        let poh = crate::runtime::create_poh_service(crate::runtime::PoHConfig::default());
+        let sched = Arc::new(RwLock::new(LeaderSchedule::new()));
+        let leader_id = sched.read().get_leader(0).to_string();
+        let bp = BlockProducer::new(
+            bc.clone(),
+            poh,
+            sched,
+            current_slot,
+            leader_id,
+        );
+
+        let alice = bs58::encode([11u8; 32]).into_string();
+        let bob = bs58::encode([22u8; 32]).into_string();
+
+        // 1. Unauthenticated / unexecuted submit_transaction MUST fail closed
+        let unexec_deposit = Transaction {
+            hash: "tx_unexec_mint".to_string(),
+            from: alice.clone(),
+            timestamp: 1,
+            data: TxData::DepositUsdt {
+                usdt_amount: 500_000_000,
+                external_tx_hash: Some("ext_fake".to_string()),
+            },
+            signature: String::new(),
+            signer_pubkey: String::new(),
+        };
+        assert!(bp.submit_transaction(unexec_deposit.clone()).is_err());
+        assert_eq!(bp.pending_tx_count(), 0);
+        assert_eq!(bc.get_balance_lamports(&alice), 0);
+
+        // 2. Direct execute_transaction MUST NOT mint or transfer tokens
+        bp.execute_transaction(&unexec_deposit).expect("receipt hook");
+        let unexec_transfer = Transaction {
+            hash: "tx_unexec_transfer".to_string(),
+            from: alice.clone(),
+            timestamp: 2,
+            data: TxData::TransferBb {
+                to: bob.clone(),
+                amount: 100_000,
+            },
+            signature: String::new(),
+            signer_pubkey: String::new(),
+        };
+        bp.execute_transaction(&unexec_transfer).expect("receipt hook");
+        assert_eq!(bc.get_balance_lamports(&alice), 0);
+        assert_eq!(bc.get_balance_lamports(&bob), 0);
+
+        // 3. record_executed_transaction anchors PoH block receipts without touching balances
+        bp.record_executed_transaction(unexec_deposit);
+        bp.record_executed_transaction(unexec_transfer);
+        let block = bp.produce_block().expect("produce slot 0 block");
+        assert_eq!(block.tx_count, 2);
+        assert_eq!(bc.get_balance_lamports(&alice), 0);
+        assert_eq!(bc.get_balance_lamports(&bob), 0);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     fn test_merkle_tree_empty() {

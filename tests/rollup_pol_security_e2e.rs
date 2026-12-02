@@ -61,15 +61,25 @@ fn rollup_l2_one_to_one_lock_root_monotonicity_and_cumulative_exit() {
         locked_at: 1_700_000_000,
         vault_address: vault.clone(),
         consumed: false,
+        consume_intent: None,
     };
     bc.atomic_rollup_lock_bb(&alice, &vault, lock_amount, &lock_rec).unwrap();
 
     assert_eq!(bc.get_balance_lamports(&alice), 40 * LAMPORTS_PER_BB);
     assert_eq!(bc.get_balance_lamports(&vault), lock_amount);
 
-    // 2. Consume lock once; second consume MUST fail with "already_consumed"
-    bc.consume_rollup_lock("lock-001").unwrap();
-    assert_eq!(bc.consume_rollup_lock("lock-001").unwrap_err(), "already_consumed");
+    // 2. Consume lock once with mandatory (rollup_id, creator, lamports, intent);
+    //    mismatched creator/lamports/rollup MUST fail, and replay MUST fail with "already_consumed"
+    assert!(bc.consume_rollup_lock("L2", "lock-001", "WrongWallet", lock_amount, "bet:M1").unwrap_err().starts_with("creator_mismatch:"));
+    assert!(bc.consume_rollup_lock("L2", "lock-001", &alice, lock_amount - 1, "bet:M1").unwrap_err().starts_with("lamports_mismatch:"));
+    assert!(bc.consume_rollup_lock("L5", "lock-001", &alice, lock_amount, "bet:M1").is_err());
+    let consumed = bc.consume_rollup_lock("L2", "lock-001", &alice, lock_amount, "bet:M1").unwrap();
+    assert!(consumed.consumed);
+    assert_eq!(consumed.consume_intent.as_deref(), Some("bet:M1"));
+    assert_eq!(
+        bc.consume_rollup_lock("L2", "lock-001", &alice, lock_amount, "refund:lock-001").unwrap_err(),
+        "already_consumed"
+    );
 
     // 3. Per-rollup state root monotonicity
     let root1 = [0x11u8; 32];

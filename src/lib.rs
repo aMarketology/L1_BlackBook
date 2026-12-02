@@ -13,6 +13,7 @@ pub mod svm;
 pub mod solana_rpc;
 pub mod relay;
 pub mod settlement;
+pub mod treasury_gateway;
 pub mod reader;
 pub mod watcher;
 pub mod kms;

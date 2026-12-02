@@ -90,13 +90,64 @@ export interface BalanceResponse {
   unit: "BB";
 }
 
+export interface SwapPoolBalancesResponse {
+  pool_address: string;
+  liquidity_model: string;
+  bb: { lamports: number; balance: number };
+  wusdt: { raw: number; balance: number };
+  ratio: number;
+  base_rate_bb_per_wusdt: number;
+  fee_bps: number;
+  fee_retained_in_pool_pct: number;
+}
+
+export interface SupplyAuditResponse {
+  status: string;
+  liquidity_model: string;
+  pol_fee_bps: number;
+  pol_pool: {
+    address: string;
+    bb_reserve_lamports: number;
+    bb_reserve: number;
+    wusdt_reserve_micro: number;
+    wusdt_reserve: number;
+  };
+  l2_rollup_vault: {
+    address: string;
+    bb_locked_lamports: number;
+    bb_locked: number;
+    total_locked_ever_lamports: number;
+  };
+  total_supply_bb: number;
+}
+
+export interface RollupLockBbResponse {
+  success: boolean;
+  lock_id: string;
+  rollup_id: string;
+  wallet_address: string;
+  bb_lamports: number;
+  vault_address: string;
+}
+
+export interface RollupExitBbResponse {
+  success: boolean;
+  rollup_id: string;
+  address: string;
+  batch_id: number;
+  withdrawn_lamports: number;
+  cumulative_withdrawn_lamports: number;
+}
+
 export interface TransferResponse {
   success: boolean;
+  tx_id?: string;
+  status?: string;
   from: string;
   to: string;
   amount: number;
-  from_balance: number;
-  to_balance: number;
+  from_balance?: number;
+  to_balance?: number;
 }
 
 export interface FaucetResponse {
@@ -106,29 +157,19 @@ export interface FaucetResponse {
   new_balance: number;
 }
 
-export interface EscrowDepositResponse {
-  success: boolean;
-  deposited: number;
-  wallet_address: string;
-  escrow_address: string;
-  user_balance: number;
-  escrow_balance: number;
-}
-
-export interface EscrowWithdrawResponse {
-  success: boolean;
-  withdrawn: number;
-  wallet_address: string;
-  new_balance: number;
-}
-
 export interface SwapResponse {
   success: boolean;
-  message: string;
-  bb_debited?: number;
-  usdc_credited?: number;
-  usdc_debited?: number;
-  bb_credited?: number;
+  message?: string;
+  bb_debited_lamports?: number;
+  wusdt_gross_micro?: number;
+  wusdt_credited_micro?: number;
+  usdc_debited_micro?: number;
+  bb_gross_lamports?: number;
+  bb_credited_lamports?: number;
+  fee_bps?: number;
+  fee_retained_wusdt_micro?: number;
+  fee_retained_bb_lamports?: number;
+  pool_address?: string;
 }
 
 export interface UsdcBalanceResponse {
@@ -166,18 +207,6 @@ export interface BlockResponse {
     from: string;
     type: string;
   }>;
-}
-
-export interface EscrowStatusResponse {
-  escrow_address: string;
-  escrow_balance: number;
-  total_markets: number;
-  l2_sequencer_configured: boolean;
-}
-
-export interface EscrowMarketResponse {
-  market_id: string;
-  merkle_root: string;
 }
 
 // ── Crypto helpers ─────────────────────────────────────────────────────────
@@ -436,14 +465,28 @@ export class BlackBookSDK {
     return this.get("/turbine/status");
   }
 
-  /** GET /escrow/status — Global escrow vault info */
-  escrowStatus(): Promise<EscrowStatusResponse> {
-    return this.get("/escrow/status");
+  /** GET /supply/audit — Protocol-Owned Liquidity & L2 Rollup Vault supply audit */
+  getSupplyAudit(): Promise<SupplyAuditResponse> {
+    return this.get("/supply/audit");
   }
 
-  /** GET /escrow/market/:market_id — Merkle root for a specific L2 market */
-  escrowMarket(marketId: string): Promise<EscrowMarketResponse> {
-    return this.get(`/escrow/market/${marketId}`);
+  /** GET /swap/pool/balances — POL Swap Pool reserves and active fee_bps (default 30 bps / 0.30%) */
+  getSwapPoolBalances(): Promise<SwapPoolBalancesResponse> {
+    return this.get("/swap/pool/balances");
+  }
+
+  /** GET /da/:rollupId/pool — Non-custodial Rollup Vault PDA balance */
+  getDaPool(rollupId: string = "L2"): Promise<Record<string, unknown>> {
+    return this.get(`/da/${rollupId}/pool`);
+  }
+
+  /** GET /rollup/:rollupId/locks/creator/:address — Locks created by wallet */
+  getRollupLocksByCreator(
+    address?: string,
+    rollupId: string = "L2"
+  ): Promise<Record<string, unknown>> {
+    const addr = address ?? this.requireWallet().address;
+    return this.get(`/rollup/${rollupId}/locks/creator/${addr}`);
   }
 
   /** GET /usdc/balance/:address — USDC SPL token balance */
@@ -538,103 +581,55 @@ export class BlackBookSDK {
     });
   }
 
+  // ── PROTOCOL-OWNED LIQUIDITY (POL) SWAP endpoints ────────────────────────
+
   /**
-   * POST /escrow/deposit — Lock $BB into the global escrow vault.
-   *
-   * Signs: `"ESCROW_DEPOSIT:{wallet_address}:{amount}:{timestamp}:{nonce}"`
-   *
-   * Tokens move: user wallet → escrow PDA.
-   * Used before placing bets on L2 markets.
-   *
-   * @param amount Amount of $BB to lock
+   * Preview BB → wUSDT output net of POL swap fee (default 30 bps / 0.30%).
    */
-  async escrowDeposit(amount: number): Promise<EscrowDepositResponse> {
-    const kp = this.requireWallet();
-    const { ed, hexToBytes, bytesToHex } = await getCrypto();
-
-    const timestamp = nowSecs();
-    const nonce = randomNonce();
-    const message = `ESCROW_DEPOSIT:${kp.address}:${amount}:${timestamp}:${nonce}`;
-
-    const sigBytes = await ed.signAsync(
-      new TextEncoder().encode(message),
-      hexToBytes(kp.privateKeyHex)
-    );
-
-    return this.post<EscrowDepositResponse>("/escrow/deposit", {
-      wallet_address: kp.address,
-      amount,
-      public_key: kp.publicKeyHex,
-      signature: bytesToHex(sigBytes),
-      timestamp,
-      nonce,
-    });
+  previewSwapBbToUsdc(bbLamports: number, feeBps: number = 30): {
+    wusdtGrossMicro: number;
+    feeWusdtMicro: number;
+    wusdtNetMicro: number;
+  } {
+    const gross = Math.floor((bbLamports * 1_000_000) / (100_000 * 10));
+    const fee = Math.floor((gross * feeBps) / 10_000);
+    return { wusdtGrossMicro: gross, feeWusdtMicro: fee, wusdtNetMicro: Math.max(0, gross - fee) };
   }
 
   /**
-   * POST /escrow/withdraw — Withdraw from escrow via merkle proof.
-   *
-   * Signs: `"ESCROW_WITHDRAW:{market_id}:{wallet_address}:{amount}:{timestamp}:{nonce}"`
-   *
-   * The merkle proof is obtained from the L2 sequencer after market settlement.
-   * Tokens move: escrow PDA → user wallet.
-   *
-   * @param marketId    L2 market identifier
-   * @param amount      Amount entitled (must match merkle leaf)
-   * @param merkleProof Array of 64-char hex sibling hashes from L2
+   * Preview wUSDT → BB output net of POL swap fee (default 30 bps / 0.30%).
    */
-  async escrowWithdraw(
-    marketId: string,
-    amount: number,
-    merkleProof: string[]
-  ): Promise<EscrowWithdrawResponse> {
-    const kp = this.requireWallet();
-    const { ed, hexToBytes, bytesToHex } = await getCrypto();
-
-    const timestamp = nowSecs();
-    const nonce = randomNonce();
-    const message = `ESCROW_WITHDRAW:${marketId}:${kp.address}:${amount}:${timestamp}:${nonce}`;
-
-    const sigBytes = await ed.signAsync(
-      new TextEncoder().encode(message),
-      hexToBytes(kp.privateKeyHex)
-    );
-
-    return this.post<EscrowWithdrawResponse>("/escrow/withdraw", {
-      market_id: marketId,
-      amount,
-      wallet_address: kp.address,
-      merkle_proof: merkleProof,
-      public_key: kp.publicKeyHex,
-      signature: bytesToHex(sigBytes),
-      timestamp,
-      nonce,
-    });
+  previewSwapUsdcToBb(wusdtMicro: number, feeBps: number = 30): {
+    bbGrossLamports: number;
+    feeBbLamports: number;
+    bbNetLamports: number;
+  } {
+    const gross = Math.floor((wusdtMicro * 100_000 * 10) / 1_000_000);
+    const fee = Math.floor((gross * feeBps) / 10_000);
+    return { bbGrossLamports: gross, feeBbLamports: fee, bbNetLamports: Math.max(0, gross - fee) };
   }
 
-  // ── SWAP endpoints ────────────────────────────────────────────────────────
-
   /**
-   * POST /swap/bb-to-usdc — Swap $BB for USDC at the fixed 1:10 rate.
+   * POST /swap/bb-to-usdc — Swap $BB lamports for wUSDT via POL pool (30 bps fee retained in pool).
    *
-   * Synchronous — executes atomically and returns final balances immediately.
-   * Signs: `SWAP_BB_USDC:<wallet>:<bb_amount>:<timestamp>:<nonce>`
+   * Signs: `SWAP_BB_USDC:<wallet>:<bb_lamports>:<timestamp>:<nonce>`
    *
-   * @param bbAmount Amount of $BB to sell
+   * @param bbLamports Integer $BB lamports to sell (1 BB = 100_000 lamports)
    */
-  async swapBbToUsdc(bbAmount: number): Promise<SwapResponse> {
+  async swapBbToUsdc(bbLamports: number): Promise<SwapResponse> {
     const kp = this.requireWallet();
     const { ed, hexToBytes, bytesToHex } = await getCrypto();
+    const rawLamports = Math.round(bbLamports);
     const timestamp = nowSecs();
     const nonce = randomNonce();
-    const message = `SWAP_BB_USDC:${kp.address}:${bbAmount}:${timestamp}:${nonce}`;
+    const message = `SWAP_BB_USDC:${kp.address}:${rawLamports}:${timestamp}:${nonce}`;
     const sigBytes = await ed.signAsync(
       new TextEncoder().encode(message),
       hexToBytes(kp.privateKeyHex)
     );
     return this.post<SwapResponse>("/swap/bb-to-usdc", {
       wallet_address: kp.address,
-      bb_amount: bbAmount,
+      bb_amount: rawLamports,
       timestamp,
       nonce,
       public_key: kp.publicKeyHex,
@@ -643,26 +638,26 @@ export class BlackBookSDK {
   }
 
   /**
-   * POST /swap/usdc-to-bb — Swap USDC for $BB at the fixed 10:1 rate.
+   * POST /swap/usdc-to-bb — Swap micro-wUSDT for $BB via POL pool (30 bps fee retained in pool).
    *
-   * Synchronous — executes atomically and returns final balances immediately.
-   * Signs: `SWAP_USDC_BB:<wallet>:<usdc_amount>:<timestamp>:<nonce>`
+   * Signs: `SWAP_USDC_BB:<wallet>:<usdc_micro>:<timestamp>:<nonce>`
    *
-   * @param usdcAmount Amount of USDC to sell
+   * @param usdcMicro Integer micro-wUSDT to sell (1 wUSDT = 1_000_000 micro)
    */
-  async swapUsdcToBb(usdcAmount: number): Promise<SwapResponse> {
+  async swapUsdcToBb(usdcMicro: number): Promise<SwapResponse> {
     const kp = this.requireWallet();
     const { ed, hexToBytes, bytesToHex } = await getCrypto();
+    const rawMicro = Math.round(usdcMicro);
     const timestamp = nowSecs();
     const nonce = randomNonce();
-    const message = `SWAP_USDC_BB:${kp.address}:${usdcAmount}:${timestamp}:${nonce}`;
+    const message = `SWAP_USDC_BB:${kp.address}:${rawMicro}:${timestamp}:${nonce}`;
     const sigBytes = await ed.signAsync(
       new TextEncoder().encode(message),
       hexToBytes(kp.privateKeyHex)
     );
     return this.post<SwapResponse>("/swap/usdc-to-bb", {
       wallet_address: kp.address,
-      usdc_amount: usdcAmount,
+      usdc_amount: rawMicro,
       timestamp,
       nonce,
       public_key: kp.publicKeyHex,
@@ -671,44 +666,97 @@ export class BlackBookSDK {
   }
 
   /**
-   * POST /usdc/transfer — Transfer USDC to another wallet.
+   * POST /usdc/transfer — Signed transfer of wUSDT to another wallet.
    *
-   * Note: This endpoint currently does not require a signature.
-   * Production use should add Ed25519 signing (planned upgrade).
-   *
-   * @param to     Recipient base58 address
-   * @param amount Amount of USDC
+   * Signs: `USDC_TRANSFER:<from>:<from>:<to>:<raw_micro_usdt>:<timestamp>:<nonce>`
    */
   async transferUsdc(to: string, amount: number): Promise<UsdcTransferResponse> {
     const kp = this.requireWallet();
+    const { ed, hexToBytes, bytesToHex } = await getCrypto();
+    const rawMicro = Math.round(amount * 1_000_000);
+    const timestamp = nowSecs();
+    const nonce = randomNonce();
+    const message = `USDC_TRANSFER:${kp.address}:${kp.address}:${to}:${rawMicro}:${timestamp}:${nonce}`;
+    const sigBytes = await ed.signAsync(
+      new TextEncoder().encode(message),
+      hexToBytes(kp.privateKeyHex)
+    );
     return this.post<UsdcTransferResponse>("/usdc/transfer", {
       from: kp.address,
       to,
       amount,
+      public_key: kp.publicKeyHex,
+      signature: bytesToHex(sigBytes),
+      timestamp,
+      nonce,
     });
   }
 
-  // ── Gulf Stream (advanced) ───────────────────────────────────────────────
+  // ── UNIVERSAL ROLLUP HUB (1:1 Lock-Only) ─────────────────────────────────
 
   /**
-   * POST /sealevel/submit — Submit a transaction to the Gulf Stream
-   * mempool for Sealevel parallel execution.
+   * POST /rollup/:rollupId/lock_bb — Lock 1:1 $BB lamports into the Rollup Vault PDA.
    *
-   * @param to       Recipient address
-   * @param amount   Amount of $BB
-   * @param priority Optional priority fee (higher = faster scheduling)
+   * Signs: `ROLLUP_LOCK_BB:<rollupId>:<wallet>:<bbLamports>:<symbolHint>:<timestamp>:<nonce>`
    */
-  async sealevelSubmit(
-    to: string,
-    amount: number,
-    priority?: number
-  ): Promise<Record<string, unknown>> {
+  async rollupLockBb(
+    bbLamports: number,
+    symbolHint: string = "MARKET",
+    rollupId: string = "L2"
+  ): Promise<RollupLockBbResponse> {
     const kp = this.requireWallet();
-    return this.post("/sealevel/submit", {
-      from: kp.address,
-      to,
-      amount,
-      priority,
+    const { ed, hexToBytes, bytesToHex } = await getCrypto();
+    const rawLamports = Math.round(bbLamports);
+    const timestamp = nowSecs();
+    const nonce = randomNonce();
+    const message = `ROLLUP_LOCK_BB:${rollupId}:${kp.address}:${rawLamports}:${symbolHint}:${timestamp}:${nonce}`;
+    const sigBytes = await ed.signAsync(
+      new TextEncoder().encode(message),
+      hexToBytes(kp.privateKeyHex)
+    );
+    return this.post<RollupLockBbResponse>(`/rollup/${rollupId}/lock_bb`, {
+      wallet_address: kp.address,
+      bb_lamports: rawLamports,
+      symbol_hint: symbolHint,
+      public_key: kp.publicKeyHex,
+      signature: bytesToHex(sigBytes),
+      timestamp,
+      nonce,
+    });
+  }
+
+  /**
+   * POST /rollup/:rollupId/exit — Exit cumulative proven $BB delta from Rollup Vault PDA.
+   *
+   * Signs: `ROLLUP_EXIT:<rollupId>:BB:<address>:<batchId>:<timestamp>:<nonce>`
+   */
+  async rollupExitBb(
+    batchId: number,
+    balanceLamports: number,
+    proofSiblings: string[],
+    siblingIsRight: boolean[],
+    rollupId: string = "L2"
+  ): Promise<RollupExitBbResponse> {
+    const kp = this.requireWallet();
+    const { ed, hexToBytes, bytesToHex } = await getCrypto();
+    const timestamp = nowSecs();
+    const nonce = randomNonce();
+    const message = `ROLLUP_EXIT:${rollupId}:BB:${kp.address}:${batchId}:${timestamp}:${nonce}`;
+    const sigBytes = await ed.signAsync(
+      new TextEncoder().encode(message),
+      hexToBytes(kp.privateKeyHex)
+    );
+    return this.post<RollupExitBbResponse>(`/rollup/${rollupId}/exit`, {
+      address: kp.address,
+      asset_type: "BB",
+      batch_id: batchId,
+      balance_lamports: Math.round(balanceLamports),
+      proof_siblings: proofSiblings,
+      sibling_is_right: siblingIsRight,
+      public_key: kp.publicKeyHex,
+      signature: bytesToHex(sigBytes),
+      timestamp,
+      nonce,
     });
   }
 }

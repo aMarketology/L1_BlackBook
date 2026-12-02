@@ -103,11 +103,15 @@ const WITHDRAWALS: TableDefinition<&str, &[u8]> = TableDefinition::new("withdraw
 const WITHDRAWAL_SEQ_COUNTER: TableDefinition<&str, u64> = TableDefinition::new("withdrawal_seq_counter");
 
 // Retired legacy tables — kept ONLY as private handles so `ConcurrentBlockchain::new`
-// can migrate any remaining L5 roots and permanently delete all three from the ReDB
+// can migrate any remaining L5 roots and permanently delete retired tables from the ReDB
 // B-tree catalog via `write_txn.delete_table(...)`.
 const LEGACY_ESCROW_DEPOSITORS: TableDefinition<&str, &[u8]> = TableDefinition::new("escrow_depositors");
 const LEGACY_ESCROW_DEPOSITORS_BY_CONTEST: TableDefinition<&str, &[u8]> = TableDefinition::new("escrow_depositors_by_contest");
 const LEGACY_L5_STATE_ROOTS: TableDefinition<u64, &[u8]> = TableDefinition::new("l5_state_roots");
+const LEGACY_CONTEST_STATES: TableDefinition<&str, &[u8]> = TableDefinition::new("contest_states");
+const LEGACY_ESCROW_CLAIMS: TableDefinition<&str, &[u8]> = TableDefinition::new("escrow_claims");
+const LEGACY_ESCROW_MARKET_ROOTS: TableDefinition<&str, &[u8]> = TableDefinition::new("escrow_market_roots");
+const LEGACY_SWAP_RATES: TableDefinition<&str, &[u8]> = TableDefinition::new("swap_rates");
 
 /// L3 NFT provenance anchors: composite key "collection_id:token_id" → AnchoredNft JSON (bytes).
 const NFT_ANCHORS: TableDefinition<&str, &[u8]> = TableDefinition::new("nft_anchors");
@@ -149,6 +153,58 @@ pub const USED_NONCES: TableDefinition<&str, u64> = TableDefinition::new("used_n
 /// replaying an old root or re-proving an unchanged balance releases nothing.
 pub const ROLLUP_CONSUMED_EXITS: TableDefinition<&str, u64> = TableDefinition::new("rollup_consumed_exits");
 
+/// Dual-Rail Treasury Gateway (`bb-treasury-gateway`) idempotent mint receipts:
+/// key = `idempotency_key` (`"<chain>:<tx_hash>:<log_index>"`) → `TreasuryMintRecord` JSON.
+pub const TREASURY_GATEWAY_MINTS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("treasury_gateway_mints");
+
+/// Dual-Rail Treasury Gateway (`bb-treasury-gateway`) finalized burns + Burn Proofs:
+/// key = `burn_id` (64-char lowercase SHA-256 hex) → `TreasuryBurnRecord` JSON.
+pub const TREASURY_GATEWAY_BURNS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("treasury_gateway_burns");
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TreasuryMintRecord {
+    pub idempotency_key: String,
+    pub source_chain: i32,
+    pub source_tx_hash: String,
+    pub log_index: u32,
+    pub source_asset: String,
+    pub sender_address: String,
+    pub recipient_l1_address: String,
+    pub amount_micro_usd: u64,
+    pub minted_bb_lamports: u64,
+    pub l1_tx_id: String,
+    pub l1_slot: u64,
+    pub new_recipient_balance_lamports: u64,
+    pub new_total_supply_lamports: u64,
+    pub observed_at_unix: u64,
+    pub minted_at_unix: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TreasuryBurnRecord {
+    pub burn_id: String,
+    pub l1_tx_id: String,
+    pub l1_slot: u64,
+    pub burned_at_unix: u64,
+    pub burner_l1_address: String,
+    pub destination_chain: i32,
+    pub destination_address: String,
+    pub destination_asset: String,
+    pub burned_bb_lamports: u64,
+    pub payout_micro_usd: u64,
+    pub proof_scheme: i32,
+    pub payload_hash_hex: String,
+    pub canonical_payload_hex: String,
+    pub signer_pubkey_hex: String,
+    pub signature_hex: String,
+    pub settled: bool,
+    pub settlement_tx_hash: Option<String>,
+    pub settled_micro_usd: Option<u64>,
+    pub settled_at_unix: Option<u64>,
+}
+
 // NOTE: Two-tier vault table constants (TIER1_STATE, TIER2_STATE,
 // DIME_VINTAGES, CPI_HISTORY, DIME_BALANCES) were removed — the DIME/vault
 // feature was designed but never wired up. Recoverable from git history.
@@ -163,6 +219,18 @@ pub struct SlotMeta {
     pub slot: u64,
     pub terminal_hash: String,
 }
+
+/// Lightweight 1-row chain-tip checkpoint stored under `METADATA["chain_tip"]`
+/// so PoH slot height and block-hash chaining survive restarts without persisting
+/// multi-kilobyte JSON `FinalizedBlock` records on empty 400ms ticks.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChainTipCheckpoint {
+    pub slot: u64,
+    pub hash: String,
+    pub timestamp: u64,
+}
+
+const CHAIN_TIP_METADATA_KEY: &str = "chain_tip";
 
 /// Transaction type enum for type-safe categorization
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -712,35 +780,39 @@ impl ConcurrentBlockchain {
         }
         let cutoff = current_slot - Self::FINALIZATION_DEPTH;
 
+        // Read-first fast path: avoid opening an empty MVCC write transaction
+        // when there are zero stale Merkle nodes to delete.
+        let to_delete: Vec<(u64, Vec<u8>)> = {
+            let read_txn = self.db.begin_read()?;
+            let Ok(read_table) = read_txn.open_table(MERKLE_NODES) else {
+                return Ok(0);
+            };
+            let mut keys = Vec::new();
+            for item in read_table.iter()? {
+                let (k, _) = item?;
+                let (slot, path) = k.value();
+                if slot < cutoff {
+                    keys.push((slot, path.to_vec()));
+                }
+            }
+            keys
+        };
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+
         let write_txn = self.db.begin_write()?;
-        let pruned;
+        let pruned = to_delete.len() as u64;
         {
             let mut table = write_txn.open_table(MERKLE_NODES)?;
-            // Collect keys to delete (can't delete while iterating over a mutable table)
-            let to_delete: Vec<(u64, Vec<u8>)> = {
-                let read_txn_inner = self.db.begin_read()?;
-                let read_table = read_txn_inner.open_table(MERKLE_NODES)?;
-                let mut keys = Vec::new();
-                let mut iter = read_table.iter()?;
-                while let Some(Ok((k, _))) = iter.next() {
-                    let (slot, path) = k.value();
-                    if slot < cutoff {
-                        keys.push((slot, path.to_vec()));
-                    }
-                }
-                keys
-            };
-
-            pruned = to_delete.len() as u64;
             for (slot, path) in &to_delete {
                 table.remove(&(*slot, path.as_slice()))?;
             }
         }
         write_txn.commit()?;
 
-        if pruned > 0 {
-            tracing::info!(pruned_nodes = pruned, cutoff_slot = cutoff, "gc_merkle_nodes: pruned orphaned Merkle nodes");
-        }
+        tracing::info!(pruned_nodes = pruned, cutoff_slot = cutoff, "gc_merkle_nodes: pruned orphaned Merkle nodes");
         Ok(pruned)
     }
 
@@ -762,11 +834,24 @@ impl ConcurrentBlockchain {
         }
 
         let mut db = Database::create(&db_file)?;
-        let clean = db.check_integrity()?;
-        if !clean {
-            warn!(path = %db_file, "ReDB check_integrity repaired uncommitted pages on startup");
+        // Gate full B-tree page walk (`check_integrity`) behind L1_CHECK_INTEGRITY_ON_BOOT=1.
+        // ReDB's native CoW/MVCC header recovery is O(1) (<10ms) on normal restarts, whereas
+        // `check_integrity` walks every page on disk (~4 minutes on multi-GB files).
+        let run_integrity_scan = std::env::var("L1_CHECK_INTEGRITY_ON_BOOT")
+            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if run_integrity_scan {
+            let clean = db.check_integrity()?;
+            if !clean {
+                warn!(path = %db_file, "ReDB check_integrity repaired uncommitted pages on startup");
+            } else {
+                info!(path = %db_file, "ReDB check_integrity passed cleanly");
+            }
         } else {
-            info!(path = %db_file, "ReDB check_integrity passed cleanly");
+            info!(
+                path = %db_file,
+                "Fast boot: relying on ReDB O(1) MVCC recovery (set L1_CHECK_INTEGRITY_ON_BOOT=1 for full page scan)"
+            );
         }
 
         // Read any legacy L5 state roots BEFORE deleting `l5_state_roots`
@@ -822,6 +907,9 @@ impl ConcurrentBlockchain {
             let _ = write_txn.open_table(USED_NONCES)?;
             // Rollup exit double-spend guard
             let _ = write_txn.open_table(ROLLUP_CONSUMED_EXITS)?;
+            // Treasury Gateway idempotent mints & pending/settled burns
+            let _ = write_txn.open_table(TREASURY_GATEWAY_MINTS)?;
+            let _ = write_txn.open_table(TREASURY_GATEWAY_BURNS)?;
 
             // Permanently delete retired legacy tables from the ReDB B-tree catalog
             let mut deleted_legacy: Vec<&'static str> = Vec::new();
@@ -839,6 +927,17 @@ impl ConcurrentBlockchain {
                 Ok(true) => deleted_legacy.push("l5_state_roots"),
                 Ok(false) | Err(redb::TableError::TableDoesNotExist(_)) => {}
                 Err(e) => return Err(Box::new(e)),
+            }
+            for (name, legacy_def) in [
+                ("contest_states", LEGACY_CONTEST_STATES),
+                ("escrow_claims", LEGACY_ESCROW_CLAIMS),
+                ("escrow_market_roots", LEGACY_ESCROW_MARKET_ROOTS),
+                ("swap_rates", LEGACY_SWAP_RATES),
+            ] {
+                match write_txn.delete_table(legacy_def) {
+                    Ok(true) => deleted_legacy.push(name),
+                    Ok(false) | Err(_) => {}
+                }
             }
             if !deleted_legacy.is_empty() {
                 info!(tables = ?deleted_legacy, "Permanently deleted retired L1 tables from ReDB catalog");
@@ -1470,14 +1569,73 @@ impl ConcurrentBlockchain {
     // BLOCK PERSISTENCE (PoH Blocks → ReDB)
     // ========================================================================
 
-    /// Persist a FinalizedBlock to ReDB (BLOCKS table: slot → bincode)
+    /// Advance the in-memory block height counter on empty ticks without disk I/O.
+    #[inline]
+    pub fn advance_block_height(&self, height: u64) {
+        self.block_height.fetch_max(height, Ordering::Relaxed);
+    }
+
+    /// Persist a lightweight 1-row chain-tip checkpoint (`METADATA["chain_tip"]`)
+    /// so PoH slot height and block-hash continuity survive restarts across empty slots.
+    pub fn save_chain_tip(&self, slot: u64, hash: &str, timestamp: u64) -> Result<(), String> {
+        let cp = ChainTipCheckpoint {
+            slot,
+            hash: hash.to_string(),
+            timestamp,
+        };
+        let encoded = serde_json::to_vec(&cp).map_err(|e| e.to_string())?;
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut meta = write_txn.open_table(METADATA).map_err(|e| e.to_string())?;
+            meta.insert(CHAIN_TIP_METADATA_KEY, encoded.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        self.block_height.fetch_max(slot + 1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Persist a non-empty `FinalizedBlock` + `SlotMeta` + `METADATA["chain_tip"]`
+    /// atomically in a single ReDB write transaction.
     pub fn store_block(&self, slot: u64, block: &crate::poh_blockchain::FinalizedBlock) -> Result<(), String> {
         let encoded = serde_json::to_vec(block)
             .map_err(|e| format!("Block serialization failed: {e}"))?;
+        let slot_meta = SlotMeta {
+            slot,
+            terminal_hash: block.hash.clone(),
+        };
+        let meta_encoded = serde_json::to_vec(&slot_meta)
+            .map_err(|e| format!("SlotMeta serialization failed: {e}"))?;
+        let tip = ChainTipCheckpoint {
+            slot,
+            hash: block.hash.clone(),
+            timestamp: block.timestamp,
+        };
+        let tip_encoded = serde_json::to_vec(&tip)
+            .map_err(|e| format!("ChainTip serialization failed: {e}"))?;
+
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut table = write_txn.open_table(BLOCKS).map_err(|e| e.to_string())?;
             table.insert(slot, encoded.as_slice()).map_err(|e| e.to_string())?;
+
+            let mut sm_table = write_txn.open_table(SLOT_META).map_err(|e| e.to_string())?;
+            sm_table.insert(slot, meta_encoded.as_slice()).map_err(|e| e.to_string())?;
+
+            let mut md_table = write_txn.open_table(METADATA).map_err(|e| e.to_string())?;
+            let should_update_tip = {
+                match md_table.get(CHAIN_TIP_METADATA_KEY).map_err(|e| e.to_string())? {
+                    Some(existing) => serde_json::from_slice::<ChainTipCheckpoint>(existing.value())
+                        .map(|prev| slot >= prev.slot)
+                        .unwrap_or(true),
+                    None => true,
+                }
+            };
+            if should_update_tip {
+                md_table
+                    .insert(CHAIN_TIP_METADATA_KEY, tip_encoded.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
         self.block_height.fetch_max(slot + 1, Ordering::Relaxed);
@@ -1485,16 +1643,124 @@ impl ConcurrentBlockchain {
     }
 
     // ========================================================================
-    // BACKUP (On-line live compaction)
+    // HOT BACKUP (In-process MVCC ReadTransaction snapshot — Windows-safe)
     // ========================================================================
 
-    /// Creates a hot backup of the ReDB database by copying the file.
-    /// Acquires a read transaction to ensure a consistent snapshot, then copies the .redb file.
+    /// Creates a consistent hot snapshot of the live ReDB database without
+    /// hitting Windows `os error 33` file locks or tearing pages:
+    ///   1. Opens a short-lived `ReadTransaction` on `self.db` and streams all
+    ///      active tables into `{dest_path}.tmp`.
+    ///   2. Drops the `ReadTransaction` immediately so MVCC pages reclaim.
+    ///   3. Verifies `check_integrity()` on the snapshot DB and closes it
+    ///      explicitly (`drop(dst_db)`).
+    ///   4. Atomically swaps `{dest_path}.tmp` → `{dest_path}` (preserving any
+    ///      existing backup until the rename succeeds).
+    ///
+    /// Callers in async contexts MUST run this inside `tokio::task::spawn_blocking`.
     pub fn backup_database(&self, dest_path: &str) -> Result<usize, String> {
-        // Hold a read transaction to prevent compaction or writes mid-copy
-        let _read_guard = self.db.begin_read().map_err(|e| format!("Backup: failed to begin read txn: {e}"))?;
-        std::fs::copy(self.db_path.as_str(), dest_path)
-            .map_err(|e| format!("Database backup failed: {e}"))?;
+        let dest = std::path::Path::new(dest_path);
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Backup: failed to create parent dir: {e}"))?;
+            }
+        }
+        let tmp_path = format!("{dest_path}.tmp");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut dst_db = Database::create(&tmp_path)
+            .map_err(|e| format!("Backup: failed to create tmp snapshot {tmp_path}: {e}"))?;
+
+        let copy_res: Result<(), String> = (|| {
+            let src_rtxn = self.db.begin_read()
+                .map_err(|e| format!("Backup: failed to begin read txn: {e}"))?;
+            let dst_wtxn = dst_db.begin_write()
+                .map_err(|e| format!("Backup: failed to begin write txn: {e}"))?;
+
+            macro_rules! copy_tbl {
+                ($def:expr) => {{
+                    let mut dst_tbl = dst_wtxn.open_table($def).map_err(|e| e.to_string())?;
+                    if let Ok(src_tbl) = src_rtxn.open_table($def) {
+                        for item in src_tbl.iter().map_err(|e| e.to_string())? {
+                            let (k, v) = item.map_err(|e| e.to_string())?;
+                            dst_tbl.insert(k.value(), v.value()).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }};
+            }
+
+            {
+                copy_tbl!(SVM_ACCOUNTS);
+                copy_tbl!(crate::svm::accounts_db::SVM_PROGRAMS);
+                copy_tbl!(crate::svm::accounts_db::BLOCKHASH_QUEUE);
+                copy_tbl!(crate::svm::accounts_db::SVM_SIGNATURES);
+                copy_tbl!(crate::svm::accounts_db::SVM_TX_LOG);
+                copy_tbl!(crate::svm::accounts_db::SVM_ADDR_SIGS);
+
+                copy_tbl!(BLOCKS);
+                copy_tbl!(SLOT_META);
+                copy_tbl!(MERKLE_NODES);
+                copy_tbl!(METADATA);
+                copy_tbl!(TRANSACTIONS);
+                copy_tbl!(PROCESSED_BRIDGE_TXS);
+                copy_tbl!(FAUCET_CLAIMS);
+                copy_tbl!(DEPOSIT_REQUESTS);
+                copy_tbl!(UNATTRIBUTED_DEPOSITS);
+                copy_tbl!(WITHDRAWALS);
+                copy_tbl!(WITHDRAWAL_SEQ_COUNTER);
+                copy_tbl!(NFT_ANCHORS);
+                copy_tbl!(ROLLUP_LIQUIDITY_LOCKS);
+                copy_tbl!(ORACLE_NODES);
+                copy_tbl!(PENDING_ROOTS);
+                copy_tbl!(ROLLUP_STATE_ROOTS);
+                copy_tbl!(ROLLUP_TOTAL_LOCKED);
+                copy_tbl!(USED_NONCES);
+                copy_tbl!(ROLLUP_CONSUMED_EXITS);
+                copy_tbl!(TREASURY_GATEWAY_MINTS);
+                copy_tbl!(TREASURY_GATEWAY_BURNS);
+            }
+
+            // Drop MVCC ReadTransaction immediately before committing/verifying
+            // so concurrent writer pages can be reclaimed without delay.
+            drop(src_rtxn);
+            dst_wtxn.commit().map_err(|e| format!("Backup: commit failed: {e}"))?;
+            Ok(())
+        })();
+
+        if let Err(e) = copy_res {
+            drop(dst_db);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        let intact = dst_db
+            .check_integrity()
+            .map_err(|e| format!("Backup: check_integrity failed: {e}"))?;
+        drop(dst_db); // Explicit close before atomic rename
+        if !intact {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Backup: snapshot failed integrity check".to_string());
+        }
+
+        // Atomic swap: preserve any existing backup until rename completes.
+        if dest.exists() {
+            let prev_path = format!("{dest_path}.prev");
+            let _ = std::fs::remove_file(&prev_path);
+            std::fs::rename(dest_path, &prev_path)
+                .map_err(|e| format!("Backup: failed to rotate previous backup: {e}"))?;
+            if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
+                let _ = std::fs::rename(&prev_path, dest_path);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("Backup: atomic rename failed: {e}"));
+            }
+            let _ = std::fs::remove_file(&prev_path);
+        } else {
+            std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("Backup: atomic rename failed: {e}")
+            })?;
+        }
+
         let meta = std::fs::metadata(dest_path).map_err(|e| e.to_string())?;
         Ok(meta.len() as usize)
     }
@@ -1513,15 +1779,38 @@ impl ConcurrentBlockchain {
         }
     }
 
-    /// Get the highest stored block slot from ReDB
-    pub fn latest_block_slot(&self) -> Result<Option<u64>, String> {
+    /// Recover the canonical persisted chain tip `(slot, block_hash)` across both
+    /// `METADATA["chain_tip"]` and the highest persisted `BLOCKS` entry.
+    pub fn recover_chain_tip(&self) -> Result<Option<(u64, String)>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let table = read_txn.open_table(BLOCKS).map_err(|e| e.to_string())?;
-        let result = match table.last().map_err(|e| e.to_string())? {
-            Some((slot, _)) => Ok(Some(slot.value())),
-            None => Ok(None),
-        };
-        result
+
+        let mut tip_opt: Option<(u64, String)> = None;
+        if let Ok(md_tbl) = read_txn.open_table(METADATA) {
+            if let Ok(Some(guard)) = md_tbl.get(CHAIN_TIP_METADATA_KEY) {
+                if let Ok(cp) = serde_json::from_slice::<ChainTipCheckpoint>(guard.value()) {
+                    tip_opt = Some((cp.slot, cp.hash));
+                }
+            }
+        }
+
+        if let Ok(blk_tbl) = read_txn.open_table(BLOCKS) {
+            if let Ok(Some((slot_guard, val_guard))) = blk_tbl.last() {
+                let blk_slot = slot_guard.value();
+                if tip_opt.as_ref().map_or(true, |(s, _)| blk_slot >= *s) {
+                    let blk_hash = serde_json::from_slice::<crate::poh_blockchain::FinalizedBlock>(val_guard.value())
+                        .map(|b| b.hash)
+                        .unwrap_or_default();
+                    tip_opt = Some((blk_slot, blk_hash));
+                }
+            }
+        }
+
+        Ok(tip_opt)
+    }
+
+    /// Get the highest persisted slot from ReDB (`max(chain_tip.slot, BLOCKS.last().slot)`).
+    pub fn latest_block_slot(&self) -> Result<Option<u64>, String> {
+        Ok(self.recover_chain_tip()?.map(|(slot, _)| slot))
     }
 
     /// Prune blocks and transactions older than `retention_secs` seconds.
@@ -1634,52 +1923,113 @@ impl ConcurrentBlockchain {
         Ok(results)
     }
 
-    /// Persist a rollup liquidity lock record to ReDB.
-    /// Called by the `POST /rollup/lock_bb` handler after debiting the creator.
-    pub fn store_rollup_lock(&self, record: &RollupLockRecord) -> Result<(), String> {
-        let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut table = write_txn.open_table(ROLLUP_LIQUIDITY_LOCKS).map_err(|e| e.to_string())?;
-            table.insert(record.lock_id.as_str(), bytes.as_slice()).map_err(|e| e.to_string())?;
-        }
-        write_txn.commit().map_err(|e| e.to_string())
+    /// Canonical composite ReDB key for `ROLLUP_LIQUIDITY_LOCKS`: `"{rollup_id}:{lock_id}"`.
+    #[inline]
+    pub fn rollup_lock_key(rollup_id: &str, lock_id: &str) -> String {
+        format!("{}:{}", rollup_id, lock_id)
     }
 
-    /// Fetch a single lock record by lock_id. Returns None if not found.
-    /// Called by `GET /rollup/locks/:lock_id`.
-    pub fn load_rollup_lock_by_id(&self, lock_id: &str) -> Option<RollupLockRecord> {
+    /// Fetch a single lock record keyed by `(rollup_id, lock_id)`.
+    /// Falls back to legacy bare `lock_id` rows created prior to composite keying
+    /// only when the stored `record.rollup_id == rollup_id`.
+    /// Called by `GET /rollup/:rollup_id/locks/:lock_id`.
+    pub fn load_rollup_lock(&self, rollup_id: &str, lock_id: &str) -> Option<RollupLockRecord> {
         let read_txn = self.db.begin_read().ok()?;
         let table = read_txn.open_table(ROLLUP_LIQUIDITY_LOCKS).ok()?;
+        let composite = Self::rollup_lock_key(rollup_id, lock_id);
+        if let Some(value) = table.get(composite.as_str()).ok().flatten() {
+            return serde_json::from_slice::<RollupLockRecord>(value.value()).ok();
+        }
+        // Legacy pre-upgrade fallback: bare `lock_id` key, strictly scoped by `record.rollup_id`.
         let value = table.get(lock_id).ok()??;
-        serde_json::from_slice::<RollupLockRecord>(value.value()).ok()
+        let rec = serde_json::from_slice::<RollupLockRecord>(value.value()).ok()?;
+        (rec.rollup_id == rollup_id).then_some(rec)
     }
 
-    /// Mark a lock as consumed in ReDB.
+    /// Atomically validate ownership and mark a rollup lock consumed in one ReDB
+    /// write transaction.
     ///
-    /// A second consume is a hard error (`already_consumed`). Callers must not
-    /// treat that as success — a replayed lock must not credit the rollup again.
-    /// Called by `POST /rollup/locks/:lock_id/consume`.
-    pub fn consume_rollup_lock(&self, lock_id: &str) -> Result<(), String> {
+    /// Enforces ALL vault invariants on L1 (never trusting L2 alone):
+    ///   1. Keyed by `(expected_rollup_id, lock_id)` (migrating legacy bare-key rows in-place).
+    ///   2. `record.rollup_id == expected_rollup_id`
+    ///   3. `record.creator_address == expected_creator`
+    ///   4. `record.bb_lamports == expected_lamports`
+    ///   5. `!record.consumed` (replay is a hard `already_consumed` error)
+    ///   6. Persists non-empty `consume_intent` atomically with `consumed = true`.
+    ///
+    /// Called by `POST /rollup/:rollup_id/locks/:lock_id/consume`.
+    pub fn consume_rollup_lock(
+        &self,
+        expected_rollup_id: &str,
+        lock_id: &str,
+        expected_creator: &str,
+        expected_lamports: u64,
+        consume_intent: &str,
+    ) -> Result<RollupLockRecord, String> {
+        let creator = expected_creator.trim();
+        let intent = consume_intent.trim();
+        if creator.is_empty() {
+            return Err("invalid_creator: expected_creator is required".to_string());
+        }
+        if expected_lamports == 0 {
+            return Err("invalid_lamports: expected_lamports must be > 0".to_string());
+        }
+        if intent.is_empty() {
+            return Err("invalid_intent: consume_intent is required".to_string());
+        }
+
+        let composite = Self::rollup_lock_key(expected_rollup_id, lock_id);
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
+        let updated = {
             let mut table = write_txn.open_table(ROLLUP_LIQUIDITY_LOCKS).map_err(|e| e.to_string())?;
-            let record_opt: Option<RollupLockRecord> = {
-                let raw = table.get(lock_id).map_err(|e| e.to_string())?;
-                match raw {
-                    Some(v) => Some(serde_json::from_slice::<RollupLockRecord>(v.value()).map_err(|e| e.to_string())?),
-                    None => None,
+            let (mut record, migrated_legacy): (RollupLockRecord, bool) = {
+                let composite_raw = table.get(composite.as_str()).map_err(|e| e.to_string())?;
+                match composite_raw {
+                    Some(v) => (
+                        serde_json::from_slice::<RollupLockRecord>(v.value()).map_err(|e| e.to_string())?,
+                        false,
+                    ),
+                    None => match table.get(lock_id).map_err(|e| e.to_string())? {
+                        Some(v) => (
+                            serde_json::from_slice::<RollupLockRecord>(v.value()).map_err(|e| e.to_string())?,
+                            true,
+                        ),
+                        None => return Err(format!("Lock {}:{} not found", expected_rollup_id, lock_id)),
+                    },
                 }
             };
-            let mut record = record_opt.ok_or_else(|| format!("Lock {} not found", lock_id))?;
+            if record.rollup_id != expected_rollup_id {
+                return Err(format!(
+                    "rollup_mismatch: lock belongs to '{}', not '{}'",
+                    record.rollup_id, expected_rollup_id
+                ));
+            }
+            if record.creator_address != creator {
+                return Err(format!(
+                    "creator_mismatch: lock creator '{}' does not match expected_creator '{}'",
+                    record.creator_address, creator
+                ));
+            }
+            if record.bb_lamports != expected_lamports {
+                return Err(format!(
+                    "lamports_mismatch: lock has {} lamports, expected {}",
+                    record.bb_lamports, expected_lamports
+                ));
+            }
             if record.consumed {
                 return Err("already_consumed".to_string());
             }
             record.consumed = true;
+            record.consume_intent = Some(intent.to_string());
             let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-            table.insert(lock_id, bytes.as_slice()).map_err(|e| e.to_string())?;
-        }
-        write_txn.commit().map_err(|e| e.to_string())
+            table.insert(composite.as_str(), bytes.as_slice()).map_err(|e| e.to_string())?;
+            if migrated_legacy {
+                let _ = table.remove(lock_id).map_err(|e| e.to_string())?;
+            }
+            record
+        };
+        write_txn.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
 
     /// Epoch last paid by the faucet for this wallet. `None` if never claimed.
@@ -2053,6 +2403,11 @@ impl ConcurrentBlockchain {
                     if rec.claimed_by.is_some() {
                         return Err("already_claimed".to_string());
                     }
+                    // Sender-binding guard: only the verified on-chain sender wallet may claim
+                    match rec.sender_address.as_deref() {
+                        Some(sender) if sender == wallet_address => {}
+                        _ => return Err("sender_mismatch".to_string()),
+                    }
                     rec.claimed_by = Some(wallet_address.to_string());
                     let rec_bytes = serde_json::to_vec(&rec).map_err(|e| e.to_string())?;
                     unattrib.insert(tx_hash, rec_bytes.as_slice()).map_err(|e| e.to_string())?;
@@ -2409,7 +2764,8 @@ impl ConcurrentBlockchain {
                 .insert(record.rollup_id.as_str(), next_locked)
                 .map_err(|e| e.to_string())?;
 
-            locks.insert(record.lock_id.as_str(), record_bytes.as_slice()).map_err(|e| e.to_string())?;
+            let composite_key = Self::rollup_lock_key(&record.rollup_id, &record.lock_id);
+            locks.insert(composite_key.as_str(), record_bytes.as_slice()).map_err(|e| e.to_string())?;
 
             let mut svm = write_txn.open_table(SVM_ACCOUNTS).map_err(|e| e.to_string())?;
             svm.insert(user_pk.to_bytes().as_slice(),  user_bytes.as_slice()).map_err(|e| e.to_string())?;
@@ -2426,6 +2782,93 @@ impl ConcurrentBlockchain {
 
         info!(lock_id = %record.lock_id, amount = amount_lamports, "Atomic rollup lock committed");
         Ok(())
+    }
+
+    /// Single-WriteTransaction ACID native `$BB` transfer (`from_addr → to_addr`).
+    ///
+    /// Commits both `SVM_ACCOUNTS` rows inside one durable ReDB write transaction
+    /// BEFORE updating `svm_accounts.hot_state` and `mirror_balance_to_cache`, then
+    /// appends the `TransactionRecord` to `TX_HISTORY`. Replaces the legacy async
+    /// Gulf Stream / Sealevel transfer queue on `/transfer` and `/transfer/simple`.
+    pub fn atomic_transfer_bb(
+        &self,
+        from_addr: &str,
+        to_addr: &str,
+        amount_lamports: u64,
+        tx_id: &str,
+    ) -> Result<(u64, u64), String> {
+        if amount_lamports == 0 {
+            return Err("Transfer amount must be > 0 lamports".to_string());
+        }
+        if from_addr == to_addr {
+            return Err("Cannot transfer to self".to_string());
+        }
+
+        let from_pk = Self::addr_to_pubkey(from_addr);
+        let to_pk = Self::addr_to_pubkey(to_addr);
+
+        let from_lamports = self.svm_accounts.get_lamports(&from_pk);
+        let to_lamports = self.svm_accounts.get_lamports(&to_pk);
+
+        if from_lamports < amount_lamports {
+            return Err(format!(
+                "Insufficient balance: {:.5} < {:.5}",
+                from_lamports as f64 / LAMPORTS_PER_BB as f64,
+                amount_lamports as f64 / LAMPORTS_PER_BB as f64,
+            ));
+        }
+
+        let new_from = from_lamports
+            .checked_sub(amount_lamports)
+            .ok_or_else(|| "Sender balance underflow".to_string())?;
+        let new_to = to_lamports
+            .checked_add(amount_lamports)
+            .ok_or_else(|| "Recipient balance overflow".to_string())?;
+
+        let from_account = AccountSharedData::new(new_from, 0, &solana_sdk::system_program::id());
+        let to_account = AccountSharedData::new(new_to, 0, &solana_sdk::system_program::id());
+
+        let from_bytes = borsh::to_vec(&StoredAccount::from(&from_account))
+            .map_err(|e| format!("Serialization error: {}", e))?;
+        let to_bytes = borsh::to_vec(&StoredAccount::from(&to_account))
+            .map_err(|e| format!("Serialization error: {}", e))?;
+
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut svm = write_txn.open_table(SVM_ACCOUNTS).map_err(|e| e.to_string())?;
+            svm.insert(from_pk.to_bytes().as_slice(), from_bytes.as_slice()).map_err(|e| e.to_string())?;
+            svm.insert(to_pk.to_bytes().as_slice(), to_bytes.as_slice()).map_err(|e| e.to_string())?;
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+
+        // Update hot_state AFTER durable ReDB commit
+        self.svm_accounts.hot_state.insert(from_pk, from_account);
+        self.svm_accounts.hot_state.insert(to_pk, to_account);
+        self.mirror_balance_to_cache(from_addr, new_from);
+        self.mirror_balance_to_cache(to_addr, new_to);
+
+        let nonce = {
+            let mut entry = self.account_nonces.entry(from_addr.to_string()).or_insert(0);
+            *entry.value_mut() += 1;
+            *entry.value()
+        };
+        let tx_record = TransactionRecord::with_id(
+            tx_id.to_string(),
+            TxType::Transfer,
+            from_addr,
+            to_addr,
+            amount_lamports,
+            nonce,
+            from_lamports,
+            new_from,
+            new_to,
+            AuthType::Ed25519,
+        );
+        if let Err(e) = self.log_transaction(tx_record) {
+            warn!("Failed to log atomic transfer receipt {}: {}", tx_id, e);
+        }
+
+        Ok((new_from, new_to))
     }
 
     /// After a successful SPL token transfer, atomically flush the two modified
@@ -2522,6 +2965,340 @@ impl ConcurrentBlockchain {
             }
         }
         Ok(results)
+    }
+
+    // ========================================================================
+    // DUAL-RAIL TREASURY GATEWAY — ACID Idempotent Mints & Burn Proofs
+    // ========================================================================
+
+    /// Atomically execute `TreasuryGatewayService.MintFromDeposit` in ONE ReDB
+    /// `WriteTransaction`.
+    pub fn atomic_treasury_gateway_mint(
+        &self,
+        template: &TreasuryMintRecord,
+    ) -> Result<(TreasuryMintRecord, bool), String> {
+        if template.idempotency_key.trim().is_empty() {
+            return Err("idempotency_key cannot be empty".to_string());
+        }
+        if template.minted_bb_lamports == 0 {
+            return Err("minted_bb_lamports must be > 0".to_string());
+        }
+
+        let pk = Self::addr_to_pubkey(&template.recipient_l1_address);
+
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let outcome: Result<(TreasuryMintRecord, Option<(AccountSharedData, u64)>), String> = (|| {
+            let mut mints = write_txn
+                .open_table(TREASURY_GATEWAY_MINTS)
+                .map_err(|e| e.to_string())?;
+            if let Some(existing_guard) = mints
+                .get(template.idempotency_key.as_str())
+                .map_err(|e| e.to_string())?
+            {
+                let existing: TreasuryMintRecord = serde_json::from_slice(existing_guard.value())
+                    .map_err(|e| format!("Corrupt TreasuryMintRecord: {e}"))?;
+                return Ok((existing, None));
+            }
+
+            let mut svm = write_txn
+                .open_table(SVM_ACCOUNTS)
+                .map_err(|e| e.to_string())?;
+            let current_account: AccountSharedData = match svm
+                .get(pk.to_bytes().as_slice())
+                .map_err(|e| e.to_string())?
+            {
+                Some(guard) => {
+                    let stored: StoredAccount =
+                        borsh::from_slice(guard.value()).map_err(|e| format!("Borsh decode error: {e}"))?;
+                    AccountSharedData::from(stored)
+                }
+                None => self
+                    .svm_accounts
+                    .get_account(&pk)
+                    .unwrap_or_else(|| AccountSharedData::new(0, 0, &solana_sdk::system_program::id())),
+            };
+
+            let new_lamports = current_account
+                .lamports()
+                .checked_add(template.minted_bb_lamports)
+                .ok_or_else(|| "Recipient balance overflow".to_string())?;
+
+            let mut updated_account = current_account;
+            updated_account.set_lamports(new_lamports);
+            updated_account.set_rent_epoch(RENT_EPOCH_EXEMPT);
+
+            let wallet_bytes = borsh::to_vec(&StoredAccount::from(&updated_account))
+                .map_err(|e| format!("Serialization error: {e}"))?;
+            svm.insert(pk.to_bytes().as_slice(), wallet_bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+
+            let current_supply = self.svm_accounts.total_lamports();
+            let new_supply = current_supply
+                .checked_add(template.minted_bb_lamports)
+                .ok_or_else(|| "Total supply overflow".to_string())?;
+
+            let mut committed = template.clone();
+            committed.new_recipient_balance_lamports = new_lamports;
+            committed.new_total_supply_lamports = new_supply;
+
+            let rec_bytes = serde_json::to_vec(&committed).map_err(|e| e.to_string())?;
+            mints
+                .insert(committed.idempotency_key.as_str(), rec_bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+
+            Ok((committed, Some((updated_account, new_lamports))))
+        })();
+
+        let (committed, maybe_update) = outcome?;
+        if let Some((updated_account, new_lamports)) = maybe_update {
+            write_txn.commit().map_err(|e| e.to_string())?;
+            self.svm_accounts.hot_state.insert(pk, updated_account);
+            self.mirror_balance_to_cache(&committed.recipient_l1_address, new_lamports);
+            self.total_supply
+                .fetch_add(committed.minted_bb_lamports, Ordering::Relaxed);
+            info!(
+                idempotency_key = %committed.idempotency_key,
+                recipient = %committed.recipient_l1_address,
+                minted_bb_lamports = committed.minted_bb_lamports,
+                new_balance_lamports = new_lamports,
+                "Atomic treasury gateway mint committed"
+            );
+            Ok((committed, false))
+        } else {
+            drop(write_txn);
+            Ok((committed, true))
+        }
+    }
+
+    /// Atomically burn `burned_bb_lamports` from `burner_l1_address` and persist
+    /// a signed `TreasuryBurnRecord` in `TREASURY_GATEWAY_BURNS` inside ONE ReDB
+    /// `WriteTransaction`.
+    pub fn atomic_treasury_gateway_burn(
+        &self,
+        record: &TreasuryBurnRecord,
+    ) -> Result<(TreasuryBurnRecord, u64), String> {
+        if record.burned_bb_lamports == 0 {
+            return Err("burned_bb_lamports must be > 0".to_string());
+        }
+        if record.burn_id.len() != 64 {
+            return Err("burn_id must be 64-char hex (32 bytes)".to_string());
+        }
+
+        let pk = Self::addr_to_pubkey(&record.burner_l1_address);
+        let rec_bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let (updated_account, new_lamports) = {
+            let mut burns = write_txn
+                .open_table(TREASURY_GATEWAY_BURNS)
+                .map_err(|e| e.to_string())?;
+            if burns
+                .get(record.burn_id.as_str())
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("Duplicate burn_id".to_string());
+            }
+
+            let mut svm = write_txn
+                .open_table(SVM_ACCOUNTS)
+                .map_err(|e| e.to_string())?;
+            let current_account: AccountSharedData = match svm
+                .get(pk.to_bytes().as_slice())
+                .map_err(|e| e.to_string())?
+            {
+                Some(guard) => {
+                    let stored: StoredAccount =
+                        borsh::from_slice(guard.value()).map_err(|e| format!("Borsh decode error: {e}"))?;
+                    AccountSharedData::from(stored)
+                }
+                None => self
+                    .svm_accounts
+                    .get_account(&pk)
+                    .unwrap_or_else(|| AccountSharedData::new(0, 0, &solana_sdk::system_program::id())),
+            };
+
+            let avail = current_account.lamports();
+            if avail < record.burned_bb_lamports {
+                return Err(format!(
+                    "Insufficient funds: {} < {} lamports",
+                    avail, record.burned_bb_lamports
+                ));
+            }
+            let next_lamports = avail
+                .checked_sub(record.burned_bb_lamports)
+                .ok_or_else(|| "Burn balance underflow".to_string())?;
+
+            let mut updated = current_account;
+            updated.set_lamports(next_lamports);
+            updated.set_rent_epoch(RENT_EPOCH_EXEMPT);
+
+            let wallet_bytes = borsh::to_vec(&StoredAccount::from(&updated))
+                .map_err(|e| format!("Serialization error: {e}"))?;
+            svm.insert(pk.to_bytes().as_slice(), wallet_bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+            burns
+                .insert(record.burn_id.as_str(), rec_bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+
+            (updated, next_lamports)
+        };
+        write_txn.commit().map_err(|e| e.to_string())?;
+
+        self.svm_accounts.hot_state.insert(pk, updated_account);
+        self.mirror_balance_to_cache(&record.burner_l1_address, new_lamports);
+        self.total_supply
+            .fetch_sub(record.burned_bb_lamports, Ordering::Relaxed);
+
+        info!(
+            burn_id = %record.burn_id,
+            burner = %record.burner_l1_address,
+            burned_bb_lamports = record.burned_bb_lamports,
+            new_balance_lamports = new_lamports,
+            "Atomic treasury gateway burn committed"
+        );
+
+        Ok((record.clone(), new_lamports))
+    }
+
+    /// Idempotently acknowledge external settlement of a pending burn (`AckBurnSettled`).
+    pub fn atomic_treasury_ack_burn_settled(
+        &self,
+        burn_id: &str,
+        destination_chain: i32,
+        settlement_tx_hash: &str,
+        settled_micro_usd: u64,
+        settled_at_unix: u64,
+    ) -> Result<(TreasuryBurnRecord, bool), String> {
+        if settlement_tx_hash.trim().is_empty() {
+            return Err("settlement_tx_hash cannot be empty".to_string());
+        }
+
+        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let (rec, already_acked) = {
+            let mut burns = write_txn
+                .open_table(TREASURY_GATEWAY_BURNS)
+                .map_err(|e| e.to_string())?;
+            let existing: TreasuryBurnRecord = {
+                let guard = burns
+                    .get(burn_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Unknown burn_id: {burn_id}"))?;
+                serde_json::from_slice(guard.value())
+                    .map_err(|e| format!("Corrupt TreasuryBurnRecord: {e}"))?
+            };
+
+            if existing.settled {
+                (existing, true)
+            } else {
+                if destination_chain != 0 && existing.destination_chain != destination_chain {
+                    return Err(format!(
+                        "destination_chain mismatch: burn has {}, ack sent {}",
+                        existing.destination_chain, destination_chain
+                    ));
+                }
+                if settled_micro_usd != existing.payout_micro_usd {
+                    return Err(format!(
+                        "settled_micro_usd mismatch: expected {}, got {}",
+                        existing.payout_micro_usd, settled_micro_usd
+                    ));
+                }
+                let mut updated = existing;
+                updated.settled = true;
+                updated.settlement_tx_hash = Some(settlement_tx_hash.to_string());
+                updated.settled_micro_usd = Some(settled_micro_usd);
+                updated.settled_at_unix = Some(settled_at_unix);
+                let bytes = serde_json::to_vec(&updated).map_err(|e| e.to_string())?;
+                burns
+                    .insert(burn_id, bytes.as_slice())
+                    .map_err(|e| e.to_string())?;
+                (updated, false)
+            }
+        };
+
+        if already_acked {
+            drop(write_txn);
+        } else {
+            write_txn.commit().map_err(|e| e.to_string())?;
+            info!(
+                burn_id = %burn_id,
+                settlement_tx_hash = %settlement_tx_hash,
+                "Treasury burn marked settled on L1"
+            );
+        }
+        Ok((rec, already_acked))
+    }
+
+    pub fn get_treasury_burn(&self, burn_id: &str) -> Result<Option<TreasuryBurnRecord>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = match read_txn.open_table(TREASURY_GATEWAY_BURNS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        match table.get(burn_id).map_err(|e| e.to_string())? {
+            Some(guard) => {
+                let rec: TreasuryBurnRecord =
+                    serde_json::from_slice(guard.value()).map_err(|e| e.to_string())?;
+                Ok(Some(rec))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_pending_treasury_burns(
+        &self,
+        destination_chain: i32,
+        from_slot: u64,
+        limit: usize,
+    ) -> Result<Vec<TreasuryBurnRecord>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = match read_txn.open_table(TREASURY_GATEWAY_BURNS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut pending = Vec::new();
+        for entry in table.iter().map_err(|e| e.to_string())? {
+            let (_k, v) = entry.map_err(|e| e.to_string())?;
+            if let Ok(rec) = serde_json::from_slice::<TreasuryBurnRecord>(v.value()) {
+                if rec.settled {
+                    continue;
+                }
+                if destination_chain != 0 && rec.destination_chain != destination_chain {
+                    continue;
+                }
+                if rec.l1_slot < from_slot {
+                    continue;
+                }
+                pending.push(rec);
+            }
+        }
+        pending.sort_by_key(|r| (r.l1_slot, r.burned_at_unix));
+        let cap = if limit == 0 { 100 } else { limit.min(1000) };
+        pending.truncate(cap);
+        Ok(pending)
+    }
+
+    pub fn pending_treasury_burn_totals(&self) -> Result<(u64, u32), String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = match read_txn.open_table(TREASURY_GATEWAY_BURNS) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok((0, 0)),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut total_lamports = 0u64;
+        let mut count = 0u32;
+        for entry in table.iter().map_err(|e| e.to_string())? {
+            let (_k, v) = entry.map_err(|e| e.to_string())?;
+            if let Ok(rec) = serde_json::from_slice::<TreasuryBurnRecord>(v.value()) {
+                if !rec.settled {
+                    total_lamports = total_lamports.saturating_add(rec.burned_bb_lamports);
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        Ok((total_lamports, count))
     }
 
     /// Load the current value of the withdrawal sequence counter from ReDB.
@@ -2673,6 +3450,10 @@ pub struct UnattributedDeposit {
     pub observed_at: u64,
     /// BB wallet address that claimed this deposit (None = unclaimed)
     pub claimed_by: Option<String>,
+    /// Verified on-chain Solana sender / token-authority address bound to this deposit.
+    /// Prevents third parties from front-running `/deposit/claim` with another tx hash.
+    #[serde(default)]
+    pub sender_address: Option<String>,
 }
 
 // ============================================================================
@@ -2762,10 +3543,14 @@ pub struct RollupLockRecord {
     pub locked_at: u64,
     /// Rollup liquidity pool PDA that received the funds.
     pub vault_address: String,
-    /// True once the L5 sequencer has credited rollup-$BB for this lock.
+    /// True once the rollup sequencer has consumed this lock.
     /// Prevents double-credit replay attacks.
     #[serde(default)]
     pub consumed: bool,
+    /// Unique operation intent persisted atomically when consumed
+    /// (e.g. "bet:<market_id>", "creator:<market_id>", "refund:<lock_id>").
+    #[serde(default)]
+    pub consume_intent: Option<String>,
 }
 
 // ============================================================================
@@ -2888,28 +3673,39 @@ impl ConcurrentBlockchain {
     }
 
     /// Append a new state root for `rollup_id` at `batch_id`.
-    /// Enforces per-rollup monotonicity: batch_id must exceed the current
-    /// latest batch for that specific rollup (L2 and L5 counters are independent).
+    /// Enforces strictly monotonic per-rollup `batch_id` INSIDE the single ReDB
+    /// `WriteTransaction` (eliminating read-then-write TOCTOU races and preventing
+    /// older state root replay even across restarts or concurrent submissions).
     pub fn store_rollup_state_root(
         &self,
         rollup_id: &str,
         batch_id: u64,
         root: [u8; 32],
     ) -> Result<(), String> {
-        if let Some(latest) = self.latest_rollup_batch_id(rollup_id) {
-            if batch_id <= latest {
-                return Err(format!(
-                    "{} batch_id {} is not greater than latest {} (monotonicity violation)",
-                    rollup_id, batch_id, latest
-                ));
-            }
-        }
+        let prefix = format!("{}:", rollup_id);
         let key = Self::rollup_root_key(rollup_id, batch_id);
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut table = write_txn
                 .open_table(ROLLUP_STATE_ROOTS)
                 .map_err(|e| e.to_string())?;
+            let mut latest: Option<u64> = None;
+            for entry in table.iter().map_err(|e| e.to_string())? {
+                let (k, _) = entry.map_err(|e| e.to_string())?;
+                if let Some(num_str) = k.value().strip_prefix(&prefix) {
+                    if let Ok(b) = num_str.parse::<u64>() {
+                        latest = Some(latest.map_or(b, |cur| cur.max(b)));
+                    }
+                }
+            }
+            if let Some(prev) = latest {
+                if batch_id <= prev {
+                    return Err(format!(
+                        "{} batch_id {} is not greater than latest {} (monotonicity violation)",
+                        rollup_id, batch_id, prev
+                    ));
+                }
+            }
             table
                 .insert(key.as_str(), root.as_slice())
                 .map_err(|e| e.to_string())?;
@@ -3032,6 +3828,699 @@ impl ConcurrentBlockchain {
             }
         }
         latest
+    }
+}
+
+// ============================================================================
+// OFFLINE REDB AUDIT & ZERO-LOSS COMPACTION (`--audit-db` / `--compact-db`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct CompactionReport {
+    pub db_file: String,
+    pub backup_file: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub accounts_preserved: usize,
+    pub total_lamports_preserved: u128,
+    pub empty_blocks_pruned: u64,
+    pub nonempty_blocks_preserved: u64,
+    pub highest_slot_preserved: Option<u64>,
+    pub summary_text: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CompactBlockProbe {
+    slot: u64,
+    tx_count: u32,
+    hash: String,
+    #[serde(default)]
+    timestamp: u64,
+}
+
+impl ConcurrentBlockchain {
+    fn resolve_redb_file(path: &str) -> String {
+        if path.ends_with(".redb") {
+            path.to_string()
+        } else {
+            format!("{}/blockchain.redb", path)
+        }
+    }
+
+    fn open_offline_db(db_file: &str) -> Result<Database, String> {
+        if !std::path::Path::new(db_file).exists() {
+            return Err(format!("ReDB file does not exist: {db_file}"));
+        }
+        Database::open(db_file).map_err(|e| match e {
+            redb::DatabaseError::DatabaseAlreadyOpen => format!(
+                "Database '{db_file}' is currently open/locked by BlackBookL1. Stop BlackBookL1 first (`Stop-Service BlackBookL1`), then re-run."
+            ),
+            other => {
+                let msg = other.to_string();
+                if msg.contains("locked") || msg.contains("os error 33") {
+                    format!(
+                        "Database '{db_file}' is locked by a running BlackBookL1 process. Stop BlackBookL1 first (`Stop-Service BlackBookL1`), then re-run."
+                    )
+                } else {
+                    format!("Failed to open '{db_file}': {msg}")
+                }
+            }
+        })
+    }
+
+    /// Read-only per-table audit of an offline `.redb` file.
+    /// Never opens a write transaction and never modifies a single byte.
+    pub fn audit_database_offline(path: &str) -> Result<String, String> {
+        use redb::{MultimapTableHandle, ReadableTableMetadata, TableHandle};
+
+        let db_file = Self::resolve_redb_file(path);
+        let file_bytes = std::fs::metadata(&db_file)
+            .map_err(|e| format!("metadata({db_file}): {e}"))?
+            .len();
+        let db = Self::open_offline_db(&db_file)?;
+        let rtxn = db.begin_read().map_err(|e| e.to_string())?;
+
+        let mut catalog: Vec<String> = rtxn
+            .list_tables()
+            .map_err(|e| e.to_string())?
+            .map(|h| h.name().to_string())
+            .collect();
+        catalog.sort();
+        let multimaps: Vec<String> = rtxn
+            .list_multimap_tables()
+            .map_err(|e| e.to_string())?
+            .map(|h| h.name().to_string())
+            .collect();
+
+        struct Row {
+            name: String,
+            rows: u64,
+            key_b: u64,
+            val_b: u64,
+            stored_b: u64,
+            meta_b: u64,
+            frag_b: u64,
+        }
+        let mut table_rows: Vec<Row> = Vec::new();
+        let mut empty_blocks = 0u64;
+        let mut empty_block_val_b = 0u64;
+        let mut nonempty_blocks = 0u64;
+        let mut nonempty_block_val_b = 0u64;
+        let mut min_slot: Option<u64> = None;
+        let mut max_slot: Option<u64> = None;
+
+        if let Ok(tbl) = rtxn.open_table(BLOCKS) {
+            let rows = tbl.len().unwrap_or(0);
+            let (stored_b, meta_b, frag_b) = tbl
+                .stats()
+                .map(|s| (s.stored_bytes() as u64, s.metadata_bytes() as u64, s.fragmented_bytes() as u64))
+                .unwrap_or((0, 0, 0));
+            let mut key_b = 0u64;
+            let mut val_b = 0u64;
+            if let Ok(iter) = tbl.iter() {
+                for item in iter.flatten() {
+                    let s = item.0.value();
+                    let v = item.1.value();
+                    key_b += 8;
+                    val_b += v.len() as u64;
+                    min_slot = Some(min_slot.map_or(s, |m| m.min(s)));
+                    max_slot = Some(max_slot.map_or(s, |m| m.max(s)));
+                    if let Ok(bp) = serde_json::from_slice::<CompactBlockProbe>(v) {
+                        if bp.tx_count == 0 {
+                            empty_blocks += 1;
+                            empty_block_val_b += v.len() as u64;
+                        } else {
+                            nonempty_blocks += 1;
+                            nonempty_block_val_b += v.len() as u64;
+                        }
+                    } else {
+                        nonempty_blocks += 1;
+                        nonempty_block_val_b += v.len() as u64;
+                    }
+                }
+            }
+            table_rows.push(Row { name: "blocks".into(), rows, key_b, val_b, stored_b, meta_b, frag_b });
+        }
+
+        macro_rules! stat_table {
+            ($def:expr, $name:expr, $klen:expr, $vlen:expr) => {
+                if let Ok(tbl) = rtxn.open_table($def) {
+                    let rows = tbl.len().unwrap_or(0);
+                    let (stored_b, meta_b, frag_b) = tbl
+                        .stats()
+                        .map(|s| (s.stored_bytes() as u64, s.metadata_bytes() as u64, s.fragmented_bytes() as u64))
+                        .unwrap_or((0, 0, 0));
+                    let mut key_b = 0u64;
+                    let mut val_b = 0u64;
+                    if let Ok(iter) = tbl.iter() {
+                        for item in iter.flatten() {
+                            key_b += ($klen)(&item.0);
+                            val_b += ($vlen)(&item.1);
+                        }
+                    }
+                    table_rows.push(Row { name: $name.into(), rows, key_b, val_b, stored_b, meta_b, frag_b });
+                }
+            };
+        }
+
+        stat_table!(SLOT_META, "slot_meta", |_k: &redb::AccessGuard<u64>| 8u64, |v: &redb::AccessGuard<&[u8]>| v.value().len() as u64);
+        stat_table!(crate::svm::accounts_db::BLOCKHASH_QUEUE, "blockhash_queue", |_k: &redb::AccessGuard<u64>| 8u64, |v: &redb::AccessGuard<&[u8]>| v.value().len() as u64);
+        stat_table!(MERKLE_NODES, "merkle_nodes", |k: &redb::AccessGuard<(u64, &[u8])>| 8u64 + k.value().1.len() as u64, |v: &redb::AccessGuard<&[u8]>| v.value().len() as u64);
+        for (def, name) in [
+            (METADATA, "metadata"),
+            (TRANSACTIONS, "transactions"),
+            (DEPOSIT_REQUESTS, "deposit_requests"),
+            (UNATTRIBUTED_DEPOSITS, "unattributed_deposits"),
+            (WITHDRAWALS, "withdrawals"),
+            (NFT_ANCHORS, "nft_anchors"),
+            (ROLLUP_LIQUIDITY_LOCKS, "rollup_liquidity_locks"),
+            (ORACLE_NODES, "oracle_nodes"),
+            (PENDING_ROOTS, "pending_roots"),
+            (ROLLUP_STATE_ROOTS, "rollup_state_roots"),
+            (TREASURY_GATEWAY_MINTS, "treasury_gateway_mints"),
+            (TREASURY_GATEWAY_BURNS, "treasury_gateway_burns"),
+            (crate::svm::accounts_db::SVM_TX_LOG, "svm_tx_log"),
+        ] {
+            stat_table!(def, name, |k: &redb::AccessGuard<&str>| k.value().len() as u64, |v: &redb::AccessGuard<&[u8]>| v.value().len() as u64);
+        }
+        stat_table!(PROCESSED_BRIDGE_TXS, "processed_bridge_txs", |k: &redb::AccessGuard<&str>| k.value().len() as u64, |v: &redb::AccessGuard<&str>| v.value().len() as u64);
+        for (def, name) in [
+            (FAUCET_CLAIMS, "faucet_claims"),
+            (WITHDRAWAL_SEQ_COUNTER, "withdrawal_seq_counter"),
+            (ROLLUP_TOTAL_LOCKED, "rollup_total_locked"),
+            (USED_NONCES, "used_nonces"),
+            (ROLLUP_CONSUMED_EXITS, "rollup_consumed_exits"),
+            (crate::svm::accounts_db::SVM_ADDR_SIGS, "svm_addr_sigs"),
+        ] {
+            stat_table!(def, name, |k: &redb::AccessGuard<&str>| k.value().len() as u64, |_v: &redb::AccessGuard<u64>| 8u64);
+        }
+        for (def, name) in [
+            (SVM_ACCOUNTS, "svm_accounts"),
+            (crate::svm::accounts_db::SVM_PROGRAMS, "svm_programs"),
+        ] {
+            stat_table!(def, name, |k: &redb::AccessGuard<&[u8]>| k.value().len() as u64, |v: &redb::AccessGuard<&[u8]>| v.value().len() as u64);
+        }
+        stat_table!(crate::svm::accounts_db::SVM_SIGNATURES, "svm_signatures", |k: &redb::AccessGuard<&[u8]>| k.value().len() as u64, |_v: &redb::AccessGuard<u64>| 8u64);
+
+        table_rows.sort_by(|a, b| (b.stored_b + b.meta_b + b.frag_b).cmp(&(a.stored_b + a.meta_b + a.frag_b)));
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "=== BlackBook L1 Read-Only ReDB Audit ===\nFile: {} ({} bytes / {:.3} GB)\nCatalog tables ({}): {:?}\nMultimap tables ({}): {:?}\nBlocks: empty(tx=0)={} ({} B) | non-empty(tx>0)={} ({} B) | slot_range={:?}..{:?}\n\n",
+            db_file,
+            file_bytes,
+            file_bytes as f64 / 1_000_000_000.0,
+            catalog.len(),
+            catalog,
+            multimaps.len(),
+            multimaps,
+            empty_blocks,
+            empty_block_val_b,
+            nonempty_blocks,
+            nonempty_block_val_b,
+            min_slot,
+            max_slot
+        ));
+        let mut total_btree = 0u64;
+        for r in &table_rows {
+            let btree = r.stored_b + r.meta_b + r.frag_b;
+            total_btree += btree;
+            let pct = if file_bytes > 0 { (btree as f64 / file_bytes as f64) * 100.0 } else { 0.0 };
+            out.push_str(&format!(
+                "  {:<26} rows={:<10} key_B={:<10} val_B={:<12} btree_B={:<12} frag_B={:<12} ({:.4}%)\n",
+                r.name, r.rows, r.key_b, r.val_b, btree, r.frag_b, pct
+            ));
+        }
+        let freed_or_unalloc = file_bytes.saturating_sub(total_btree);
+        out.push_str(&format!(
+            "  {:<26} btree_sum={} B | unallocated/freed_mvcc={} B ({:.4}%)\n",
+            "TOTAL",
+            total_btree,
+            freed_or_unalloc,
+            if file_bytes > 0 { (freed_or_unalloc as f64 / file_bytes as f64) * 100.0 } else { 0.0 }
+        ));
+        Ok(out)
+    }
+
+    /// Safe offline compactor (`--compact-db` / `--prune-empty-blocks`).
+    ///
+    /// Copies 100% of financial, account, rollup, bridge, nonce, oracle, and
+    /// transaction tables + 100% of `tx_count > 0` blocks (plus the latest chain-tip
+    /// block & `METADATA["chain_tip"]`) into a brand-new fresh `.redb` file with
+    /// zero dead/fragmented pages, verifies 1:1 post-copy invariants, backs up the
+    /// original file to `<db>.pre-compact.bak`, and atomically swaps in the slim DB.
+    pub fn compact_database_offline(path: &str) -> Result<CompactionReport, String> {
+        use borsh::BorshDeserialize;
+        use redb::ReadableTableMetadata;
+
+        let t0 = std::time::Instant::now();
+        let db_file = Self::resolve_redb_file(path);
+        let before_bytes = std::fs::metadata(&db_file)
+            .map_err(|e| format!("metadata({db_file}): {e}"))?
+            .len();
+
+        let tmp_file = format!("{db_file}.compact.tmp");
+        if std::path::Path::new(&tmp_file).exists() {
+            std::fs::remove_file(&tmp_file)
+                .map_err(|e| format!("Failed to remove stale temp file {tmp_file}: {e}"))?;
+        }
+
+        // ── Phase 1: Open source DB read-only & snapshot exact invariants ─────
+        let src_db = Self::open_offline_db(&db_file)?;
+        let src_rtxn = src_db.begin_read().map_err(|e| e.to_string())?;
+
+        // 1a. Verify and snapshot every SVM account byte-for-byte + u128 lamport total
+        let mut src_accounts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut src_total_lamports: u128 = 0;
+        if let Ok(tbl) = src_rtxn.open_table(SVM_ACCOUNTS) {
+            for item in tbl.iter().map_err(|e| e.to_string())? {
+                let (k, v) = item.map_err(|e| e.to_string())?;
+                let kb = k.value().to_vec();
+                let vb = v.value().to_vec();
+                if kb.len() != 32 {
+                    return Err(format!("Source SVM_ACCOUNTS has malformed key len {}", kb.len()));
+                }
+                let decoded = StoredAccount::try_from_slice(&vb)
+                    .map_err(|e| format!("Source SVM_ACCOUNTS Borsh decode failed: {e}"))?;
+                src_total_lamports = src_total_lamports.saturating_add(decoded.lamports as u128);
+                src_accounts.push((kb, vb));
+            }
+        }
+
+        // Helper closures for exact table row counts
+        macro_rules! src_len {
+            ($def:expr) => {
+                match src_rtxn.open_table($def) {
+                    Ok(t) => t.len().map_err(|e| e.to_string())?,
+                    Err(redb::TableError::TableDoesNotExist(_)) => 0u64,
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+        }
+
+        let expected_programs = src_len!(crate::svm::accounts_db::SVM_PROGRAMS);
+        let expected_sigs = src_len!(crate::svm::accounts_db::SVM_SIGNATURES);
+        let expected_tx_log = src_len!(crate::svm::accounts_db::SVM_TX_LOG);
+        let expected_addr_sigs = src_len!(crate::svm::accounts_db::SVM_ADDR_SIGS);
+        let expected_txs = src_len!(TRANSACTIONS);
+        let expected_bridge = src_len!(PROCESSED_BRIDGE_TXS);
+        let expected_faucet = src_len!(FAUCET_CLAIMS);
+        let expected_dep_req = src_len!(DEPOSIT_REQUESTS);
+        let expected_unattrib = src_len!(UNATTRIBUTED_DEPOSITS);
+        let expected_withdrawals = src_len!(WITHDRAWALS);
+        let expected_wseq = src_len!(WITHDRAWAL_SEQ_COUNTER);
+        let expected_nfts = src_len!(NFT_ANCHORS);
+        let expected_locks = src_len!(ROLLUP_LIQUIDITY_LOCKS);
+        let expected_oracles = src_len!(ORACLE_NODES);
+        let expected_pending_roots = src_len!(PENDING_ROOTS);
+        let expected_state_roots = src_len!(ROLLUP_STATE_ROOTS);
+        let expected_total_locked = src_len!(ROLLUP_TOTAL_LOCKED);
+        let expected_nonces = src_len!(USED_NONCES);
+        let expected_exits = src_len!(ROLLUP_CONSUMED_EXITS);
+        let expected_tg_mints = src_len!(TREASURY_GATEWAY_MINTS);
+        let expected_tg_burns = src_len!(TREASURY_GATEWAY_BURNS);
+
+        // ── Phase 2: Build fresh compacted ReDB ───────────────────────────────
+        let dst_db = Database::create(&tmp_file).map_err(|e| format!("create({tmp_file}): {e}"))?;
+
+        let copy_result = (|| -> Result<(u64, u64, Option<u64>), String> {
+            // 2a. Copy all state / financial / rollup / bridge / tx tables 1:1
+            let wtxn = dst_db.begin_write().map_err(|e| e.to_string())?;
+            {
+                let mut dst_svm = wtxn.open_table(SVM_ACCOUNTS).map_err(|e| e.to_string())?;
+                for (k, v) in &src_accounts {
+                    dst_svm.insert(k.as_slice(), v.as_slice()).map_err(|e| e.to_string())?;
+                }
+
+                macro_rules! copy_bytes_bytes {
+                    ($def:expr) => {{
+                        let mut dt = wtxn.open_table($def).map_err(|e| e.to_string())?;
+                        if let Ok(st) = src_rtxn.open_table($def) {
+                            for item in st.iter().map_err(|e| e.to_string())? {
+                                let (k, v) = item.map_err(|e| e.to_string())?;
+                                dt.insert(k.value(), v.value()).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }};
+                }
+                macro_rules! copy_bytes_u64 {
+                    ($def:expr) => {{
+                        let mut dt = wtxn.open_table($def).map_err(|e| e.to_string())?;
+                        if let Ok(st) = src_rtxn.open_table($def) {
+                            for item in st.iter().map_err(|e| e.to_string())? {
+                                let (k, v) = item.map_err(|e| e.to_string())?;
+                                dt.insert(k.value(), v.value()).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }};
+                }
+                macro_rules! copy_str_bytes {
+                    ($def:expr) => {{
+                        let mut dt = wtxn.open_table($def).map_err(|e| e.to_string())?;
+                        if let Ok(st) = src_rtxn.open_table($def) {
+                            for item in st.iter().map_err(|e| e.to_string())? {
+                                let (k, v) = item.map_err(|e| e.to_string())?;
+                                dt.insert(k.value(), v.value()).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }};
+                }
+                macro_rules! copy_str_str {
+                    ($def:expr) => {{
+                        let mut dt = wtxn.open_table($def).map_err(|e| e.to_string())?;
+                        if let Ok(st) = src_rtxn.open_table($def) {
+                            for item in st.iter().map_err(|e| e.to_string())? {
+                                let (k, v) = item.map_err(|e| e.to_string())?;
+                                dt.insert(k.value(), v.value()).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }};
+                }
+                macro_rules! copy_str_u64 {
+                    ($def:expr) => {{
+                        let mut dt = wtxn.open_table($def).map_err(|e| e.to_string())?;
+                        if let Ok(st) = src_rtxn.open_table($def) {
+                            for item in st.iter().map_err(|e| e.to_string())? {
+                                let (k, v) = item.map_err(|e| e.to_string())?;
+                                dt.insert(k.value(), v.value()).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }};
+                }
+
+                copy_bytes_bytes!(crate::svm::accounts_db::SVM_PROGRAMS);
+                copy_bytes_u64!(crate::svm::accounts_db::SVM_SIGNATURES);
+                copy_str_bytes!(crate::svm::accounts_db::SVM_TX_LOG);
+                copy_str_u64!(crate::svm::accounts_db::SVM_ADDR_SIGS);
+
+                copy_str_bytes!(METADATA);
+                copy_str_bytes!(TRANSACTIONS);
+                copy_str_str!(PROCESSED_BRIDGE_TXS);
+                copy_str_u64!(FAUCET_CLAIMS);
+                copy_str_bytes!(DEPOSIT_REQUESTS);
+                copy_str_bytes!(UNATTRIBUTED_DEPOSITS);
+                copy_str_bytes!(WITHDRAWALS);
+                copy_str_u64!(WITHDRAWAL_SEQ_COUNTER);
+                copy_str_bytes!(NFT_ANCHORS);
+                copy_str_bytes!(ROLLUP_LIQUIDITY_LOCKS);
+                copy_str_bytes!(ORACLE_NODES);
+                copy_str_bytes!(PENDING_ROOTS);
+                copy_str_bytes!(ROLLUP_STATE_ROOTS);
+                copy_str_u64!(ROLLUP_TOTAL_LOCKED);
+                copy_str_u64!(USED_NONCES);
+                copy_str_u64!(ROLLUP_CONSUMED_EXITS);
+                copy_str_bytes!(TREASURY_GATEWAY_MINTS);
+                copy_str_bytes!(TREASURY_GATEWAY_BURNS);
+
+                // Ensure empty active tables exist in catalog
+                let _ = wtxn.open_table(BLOCKS).map_err(|e| e.to_string())?;
+                let _ = wtxn.open_table(SLOT_META).map_err(|e| e.to_string())?;
+                let _ = wtxn.open_table(MERKLE_NODES).map_err(|e| e.to_string())?;
+                let _ = wtxn.open_table(crate::svm::accounts_db::BLOCKHASH_QUEUE).map_err(|e| e.to_string())?;
+            }
+            wtxn.commit().map_err(|e| e.to_string())?;
+
+            // 2b. Stream `BLOCKS`: preserve 100% of `tx_count > 0` blocks + latest chain tip
+            let mut empty_pruned = 0u64;
+            let mut nonempty_kept = 0u64;
+            let mut highest_tip: Option<(u64, String, u64, Option<Vec<u8>>)> = None;
+
+            if let Ok(md_tbl) = src_rtxn.open_table(METADATA) {
+                if let Ok(Some(guard)) = md_tbl.get(CHAIN_TIP_METADATA_KEY) {
+                    if let Ok(cp) = serde_json::from_slice::<ChainTipCheckpoint>(guard.value()) {
+                        highest_tip = Some((cp.slot, cp.hash, cp.timestamp, None));
+                    }
+                }
+            }
+
+            let mut retained_batch: Vec<(u64, Vec<u8>, String)> = Vec::with_capacity(256);
+            if let Ok(src_blocks) = src_rtxn.open_table(BLOCKS) {
+                for item in src_blocks.iter().map_err(|e| e.to_string())? {
+                    let (k, v) = item.map_err(|e| e.to_string())?;
+                    let slot = k.value();
+                    let bytes = v.value();
+                    match serde_json::from_slice::<CompactBlockProbe>(bytes) {
+                        Ok(bp) => {
+                            if highest_tip.as_ref().map_or(true, |(s, _, _, _)| slot >= *s) {
+                                highest_tip = Some((slot, bp.hash.clone(), bp.timestamp, Some(bytes.to_vec())));
+                            }
+                            if bp.tx_count > 0 {
+                                nonempty_kept += 1;
+                                retained_batch.push((slot, bytes.to_vec(), bp.hash));
+                            } else {
+                                empty_pruned += 1;
+                            }
+                        }
+                        Err(_) => {
+                            // Fail-safe: never drop an unparseable block row
+                            nonempty_kept += 1;
+                            retained_batch.push((slot, bytes.to_vec(), String::new()));
+                        }
+                    }
+
+                    if retained_batch.len() >= 256 {
+                        let bw = dst_db.begin_write().map_err(|e| e.to_string())?;
+                        {
+                            let mut db_blk = bw.open_table(BLOCKS).map_err(|e| e.to_string())?;
+                            let mut db_sm = bw.open_table(SLOT_META).map_err(|e| e.to_string())?;
+                            for (s, raw, h) in retained_batch.drain(..) {
+                                db_blk.insert(s, raw.as_slice()).map_err(|e| e.to_string())?;
+                                let sm = serde_json::to_vec(&SlotMeta { slot: s, terminal_hash: h })
+                                    .map_err(|e| e.to_string())?;
+                                db_sm.insert(s, sm.as_slice()).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        bw.commit().map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
+            // Flush remaining retained blocks + latest tip block + `METADATA["chain_tip"]`
+            // + bounded recent `blockhash_queue` (150) & `merkle_nodes` (32 slots)
+            let bw = dst_db.begin_write().map_err(|e| e.to_string())?;
+            let highest_slot_out = highest_tip.as_ref().map(|(s, _, _, _)| *s);
+            {
+                let mut db_blk = bw.open_table(BLOCKS).map_err(|e| e.to_string())?;
+                let mut db_sm = bw.open_table(SLOT_META).map_err(|e| e.to_string())?;
+                for (s, raw, h) in retained_batch.drain(..) {
+                    db_blk.insert(s, raw.as_slice()).map_err(|e| e.to_string())?;
+                    let sm = serde_json::to_vec(&SlotMeta { slot: s, terminal_hash: h })
+                        .map_err(|e| e.to_string())?;
+                    db_sm.insert(s, sm.as_slice()).map_err(|e| e.to_string())?;
+                }
+
+                if let Some((tip_slot, tip_hash, tip_ts, tip_raw_opt)) = &highest_tip {
+                    if let Some(tip_raw) = tip_raw_opt {
+                        if db_blk.get(*tip_slot).map_err(|e| e.to_string())?.is_none() {
+                            db_blk.insert(*tip_slot, tip_raw.as_slice()).map_err(|e| e.to_string())?;
+                            // We kept this 1 tip block so adjust empty_pruned count accurately
+                            empty_pruned = empty_pruned.saturating_sub(1);
+                        }
+                        let sm = serde_json::to_vec(&SlotMeta {
+                            slot: *tip_slot,
+                            terminal_hash: tip_hash.clone(),
+                        })
+                        .map_err(|e| e.to_string())?;
+                        db_sm.insert(*tip_slot, sm.as_slice()).map_err(|e| e.to_string())?;
+                    }
+
+                    let mut md_tbl = bw.open_table(METADATA).map_err(|e| e.to_string())?;
+                    let cp_bytes = serde_json::to_vec(&ChainTipCheckpoint {
+                        slot: *tip_slot,
+                        hash: tip_hash.clone(),
+                        timestamp: *tip_ts,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    md_tbl
+                        .insert(CHAIN_TIP_METADATA_KEY, cp_bytes.as_slice())
+                        .map_err(|e| e.to_string())?;
+                }
+
+                // Keep latest 150 blockhash_queue entries
+                if let Ok(src_bhq) = src_rtxn.open_table(crate::svm::accounts_db::BLOCKHASH_QUEUE) {
+                    let mut recent_bh: Vec<(u64, Vec<u8>)> = Vec::new();
+                    for item in src_bhq.iter().map_err(|e| e.to_string())?.rev().take(150) {
+                        let (k, v) = item.map_err(|e| e.to_string())?;
+                        recent_bh.push((k.value(), v.value().to_vec()));
+                    }
+                    let mut dst_bhq = bw.open_table(crate::svm::accounts_db::BLOCKHASH_QUEUE).map_err(|e| e.to_string())?;
+                    for (s, h) in recent_bh {
+                        dst_bhq.insert(s, h.as_slice()).map_err(|e| e.to_string())?;
+                    }
+                }
+
+                // Keep Merkle nodes within FINALIZATION_DEPTH of tip
+                if let Ok(src_mn) = src_rtxn.open_table(MERKLE_NODES) {
+                    let min_keep = highest_slot_out.unwrap_or(0).saturating_sub(Self::FINALIZATION_DEPTH);
+                    let mut dst_mn = bw.open_table(MERKLE_NODES).map_err(|e| e.to_string())?;
+                    for item in src_mn.iter().map_err(|e| e.to_string())? {
+                        let (k, v) = item.map_err(|e| e.to_string())?;
+                        let (s, p) = k.value();
+                        if s >= min_keep {
+                            dst_mn.insert((s, p), v.value()).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            }
+            bw.commit().map_err(|e| e.to_string())?;
+
+            // ── Phase 3: Strict 1:1 post-copy invariant verification ──────────
+            let dst_rtxn = dst_db.begin_read().map_err(|e| e.to_string())?;
+            let dst_svm = dst_rtxn.open_table(SVM_ACCOUNTS).map_err(|e| e.to_string())?;
+            if dst_svm.len().map_err(|e| e.to_string())? != src_accounts.len() as u64 {
+                return Err("Post-compact invariant failed: SVM_ACCOUNTS row count mismatch".into());
+            }
+            let mut dst_total_lamports: u128 = 0;
+            for (k, expected_v) in &src_accounts {
+                let guard = dst_svm
+                    .get(k.as_slice())
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Post-compact invariant failed: missing SVM account".to_string())?;
+                if guard.value() != expected_v.as_slice() {
+                    return Err("Post-compact invariant failed: SVM account byte mismatch".into());
+                }
+                let dec = StoredAccount::try_from_slice(guard.value())
+                    .map_err(|e| format!("Post-compact Borsh decode failed: {e}"))?;
+                dst_total_lamports = dst_total_lamports.saturating_add(dec.lamports as u128);
+            }
+            if dst_total_lamports != src_total_lamports {
+                return Err("Post-compact invariant failed: total lamports mismatch".into());
+            }
+
+            macro_rules! verify_len {
+                ($def:expr, $exp:expr, $label:expr) => {{
+                    let actual = dst_rtxn
+                        .open_table($def)
+                        .map_err(|e| e.to_string())?
+                        .len()
+                        .map_err(|e| e.to_string())?;
+                    if actual != $exp {
+                        return Err(format!(
+                            "Post-compact invariant failed on {}: expected {} rows, got {}",
+                            $label, $exp, actual
+                        ));
+                    }
+                }};
+            }
+
+            verify_len!(crate::svm::accounts_db::SVM_PROGRAMS, expected_programs, "svm_programs");
+            verify_len!(crate::svm::accounts_db::SVM_SIGNATURES, expected_sigs, "svm_signatures");
+            verify_len!(crate::svm::accounts_db::SVM_TX_LOG, expected_tx_log, "svm_tx_log");
+            verify_len!(crate::svm::accounts_db::SVM_ADDR_SIGS, expected_addr_sigs, "svm_addr_sigs");
+            verify_len!(TRANSACTIONS, expected_txs, "transactions");
+            verify_len!(PROCESSED_BRIDGE_TXS, expected_bridge, "processed_bridge_txs");
+            verify_len!(FAUCET_CLAIMS, expected_faucet, "faucet_claims");
+            verify_len!(DEPOSIT_REQUESTS, expected_dep_req, "deposit_requests");
+            verify_len!(UNATTRIBUTED_DEPOSITS, expected_unattrib, "unattributed_deposits");
+            verify_len!(WITHDRAWALS, expected_withdrawals, "withdrawals");
+            verify_len!(WITHDRAWAL_SEQ_COUNTER, expected_wseq, "withdrawal_seq_counter");
+            verify_len!(NFT_ANCHORS, expected_nfts, "nft_anchors");
+            verify_len!(ROLLUP_LIQUIDITY_LOCKS, expected_locks, "rollup_liquidity_locks");
+            verify_len!(ORACLE_NODES, expected_oracles, "oracle_nodes");
+            verify_len!(PENDING_ROOTS, expected_pending_roots, "pending_roots");
+            verify_len!(ROLLUP_STATE_ROOTS, expected_state_roots, "rollup_state_roots");
+            verify_len!(ROLLUP_TOTAL_LOCKED, expected_total_locked, "rollup_total_locked");
+            verify_len!(USED_NONCES, expected_nonces, "used_nonces");
+            verify_len!(ROLLUP_CONSUMED_EXITS, expected_exits, "rollup_consumed_exits");
+            verify_len!(TREASURY_GATEWAY_MINTS, expected_tg_mints, "treasury_gateway_mints");
+            verify_len!(TREASURY_GATEWAY_BURNS, expected_tg_burns, "treasury_gateway_burns");
+
+            let dst_blocks_len = dst_rtxn
+                .open_table(BLOCKS)
+                .map_err(|e| e.to_string())?
+                .len()
+                .map_err(|e| e.to_string())?;
+            if dst_blocks_len < nonempty_kept {
+                return Err(format!(
+                    "Post-compact invariant failed on blocks: expected >= {nonempty_kept} non-empty blocks, got {dst_blocks_len}"
+                ));
+            }
+
+            Ok((empty_pruned, nonempty_kept, highest_slot_out))
+        })();
+
+        // Drop all DB handles BEFORE renaming or cleaning up files on Windows
+        drop(src_rtxn);
+        drop(src_db);
+        drop(dst_db);
+
+        let (empty_blocks_pruned, nonempty_blocks_preserved, highest_slot_preserved) = match copy_result {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_file);
+                return Err(e);
+            }
+        };
+
+        // ── Phase 4: Safe backup + atomic swap ────────────────────────────────
+        let default_bak = format!("{db_file}.pre-compact.bak");
+        let backup_file = if std::path::Path::new(&default_bak).exists() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            format!("{db_file}.pre-compact.{ts}.bak")
+        } else {
+            default_bak
+        };
+
+        std::fs::rename(&db_file, &backup_file)
+            .map_err(|e| format!("Failed to rename {db_file} -> {backup_file}: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_file, &db_file) {
+            // Rollback original file immediately if final rename fails
+            let _ = std::fs::rename(&backup_file, &db_file);
+            return Err(format!("Failed to rename {tmp_file} -> {db_file} (rolled back): {e}"));
+        }
+
+        let after_bytes = std::fs::metadata(&db_file)
+            .map_err(|e| format!("metadata({db_file}): {e}"))?
+            .len();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let saved_pct = if before_bytes > 0 {
+            (1.0 - (after_bytes as f64 / before_bytes as f64)) * 100.0
+        } else {
+            0.0
+        };
+
+        let summary_text = format!(
+            "✅ BlackBook L1 ReDB Offline Compaction Complete ({:.2}s)\n\
+             • Database:                 {}\n\
+             • Pre-compact backup:       {}\n\
+             • Size before:              {} bytes ({:.3} GB)\n\
+             • Size after:               {} bytes ({:.3} MB) [-{:.2}%]\n\
+             • SVM accounts verified:    {} (1:1 exact, {} lamports = {:.5} BB)\n\
+             • Non-empty blocks kept:    {} (100% preserved)\n\
+             • Empty 0-tx blocks pruned: {}\n\
+             • Chain tip preserved:      slot {:?}\n\
+             • Rollup locks / roots / exits / txs / bridge seals: 100% 1:1 verified",
+            elapsed,
+            db_file,
+            backup_file,
+            before_bytes,
+            before_bytes as f64 / 1_000_000_000.0,
+            after_bytes,
+            after_bytes as f64 / (1024.0 * 1024.0),
+            saved_pct,
+            src_accounts.len(),
+            src_total_lamports,
+            src_total_lamports as f64 / LAMPORTS_PER_BB as f64,
+            nonempty_blocks_preserved,
+            empty_blocks_pruned,
+            highest_slot_preserved,
+        );
+
+        Ok(CompactionReport {
+            db_file,
+            backup_file,
+            before_bytes,
+            after_bytes,
+            accounts_preserved: src_accounts.len(),
+            total_lamports_preserved: src_total_lamports,
+            empty_blocks_pruned,
+            nonempty_blocks_preserved,
+            highest_slot_preserved,
+            summary_text,
+        })
     }
 }
 
@@ -3200,5 +4689,313 @@ mod tests {
             reopen_res.is_err(),
             "Expected ConcurrentBlockchain::new to fail closed on non-32-byte pubkey key"
         );
+    }
+
+    #[test]
+    fn offline_compaction_strips_empty_blocks_and_preserves_all_financial_state_1_to_1() {
+        use crate::poh_blockchain::{FinalizedBlock, OrderedTransaction};
+        use crate::protocol::{Transaction as ProtoTx, TxData};
+        use crate::runtime::PoHEntry;
+
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("dev.redb");
+        let db_path = db_file.to_str().unwrap();
+
+        let alice = "8uZS3UiPyAdVwV8DndnEjrSH75mTAeba9JGreKLY24B2";
+        let bob = "5hmGhDMUc1vN6qRbPrV8N25JdrW9Y2QG4mbwsoZwjX7J";
+        let vault = crate::svm::pda::rollup_vault_address("L2");
+        let root_1 = [0xAAu8; 32];
+
+        {
+            let bc = ConcurrentBlockchain::new(db_path).unwrap();
+            bc.mint_lamports(alice, 500 * LAMPORTS_PER_BB).unwrap();
+            bc.atomic_transfer_bb(alice, bob, 125 * LAMPORTS_PER_BB, "tx-transfer-1").unwrap();
+
+            let lock_rec = RollupLockRecord {
+                lock_id: "lock-compact-1".into(),
+                rollup_id: "L2".into(),
+                creator_address: alice.into(),
+                bb_lamports: 100 * LAMPORTS_PER_BB,
+                token_symbol_hint: None,
+                locked_at: 1_700_000_000,
+                vault_address: vault.clone(),
+                consumed: true,
+                consume_intent: Some("bet:compact-test".into()),
+            };
+            bc.atomic_rollup_lock_bb(alice, &vault, 100 * LAMPORTS_PER_BB, &lock_rec).unwrap();
+            bc.store_rollup_state_root("L2", 1, root_1).unwrap();
+            bc.atomic_rollup_bb_exit(bob, &vault, "exit-bob-1", 0, 20 * LAMPORTS_PER_BB, 20 * LAMPORTS_PER_BB).unwrap();
+            bc.record_used_nonce("nonce-1", 1_700_000_050).unwrap();
+            bc.mark_bridge_tx_processed("ext-sol-sig-1", "mint-1").unwrap();
+            bc.flush_tx_log_buffer().unwrap();
+            bc.svm_accounts.flush_block().unwrap();
+
+            let dummy_entries: Vec<PoHEntry> = (0..64)
+                .map(|i| PoHEntry {
+                    num_hashes: (i + 1) * 12500,
+                    hash: format!("{:064x}", i + 1),
+                    transactions: Vec::new(),
+                })
+                .collect();
+
+            for slot in 1u64..=122u64 {
+                let is_nonempty = slot == 17 || slot == 88;
+                let txs = if is_nonempty {
+                    vec![OrderedTransaction {
+                        tx: ProtoTx {
+                            hash: format!("poh-tx-{slot}"),
+                            from: alice.into(),
+                            timestamp: 1_700_000_000 + slot,
+                            data: TxData::TransferBb { to: bob.into(), amount: 1000 },
+                            signature: "sig".into(),
+                            signer_pubkey: "pk".into(),
+                        },
+                        poh_hash: "ab".repeat(32),
+                        poh_sequence: slot * 800_000,
+                        slot,
+                        position: 0,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let blk = FinalizedBlock {
+                    slot,
+                    timestamp: 1_700_000_000 + slot,
+                    previous_hash: format!("{:064x}", slot - 1),
+                    hash: format!("{:064x}", slot),
+                    state_root: "cc".repeat(32),
+                    accounts_hash: "cc".repeat(32),
+                    poh_hash: "dd".repeat(32),
+                    poh_sequence: slot * 800_000,
+                    poh_entries: dummy_entries.clone(),
+                    tx_count: txs.len() as u32,
+                    transactions: txs,
+                    leader: "genesis_validator".into(),
+                    epoch: 0,
+                    confirmations: 0,
+                };
+                bc.store_block(slot, &blk).unwrap();
+            }
+
+            // While `bc` is open, offline compaction MUST refuse with a lock error!
+            let locked_err = ConcurrentBlockchain::compact_database_offline(db_path).unwrap_err();
+            assert!(
+                locked_err.contains("locked") || locked_err.contains("open"),
+                "expected lock refusal while DB is open, got: {locked_err}"
+            );
+        }
+
+        let audit_before = ConcurrentBlockchain::audit_database_offline(db_path).unwrap();
+        assert!(audit_before.contains("empty(tx=0)=120"), "{audit_before}");
+        assert!(audit_before.contains("non-empty(tx>0)=2"), "{audit_before}");
+
+        // Run offline compaction now that DB handle is closed
+        let report = ConcurrentBlockchain::compact_database_offline(db_path).unwrap();
+        assert_eq!(report.nonempty_blocks_preserved, 2);
+        // 120 empty blocks minus 1 kept at tip slot 122 = 119 pruned
+        assert_eq!(report.empty_blocks_pruned, 119);
+        assert_eq!(report.highest_slot_preserved, Some(122));
+        assert!(report.after_bytes < report.before_bytes, "compacted DB must be smaller");
+        assert!(std::path::Path::new(&report.backup_file).exists(), "backup .pre-compact.bak must exist");
+
+        // Reopen ConcurrentBlockchain on compacted DB and verify 100% state + chain tip continuity
+        let bc_after = ConcurrentBlockchain::new(db_path).unwrap();
+        assert_eq!(bc_after.get_balance_lamports(alice), 275 * LAMPORTS_PER_BB);
+        assert_eq!(bc_after.get_balance_lamports(bob), 145 * LAMPORTS_PER_BB);
+        assert_eq!(bc_after.get_balance_lamports(&vault), 80 * LAMPORTS_PER_BB);
+        assert_eq!(bc_after.svm_accounts.total_lamports() as u128, report.total_lamports_preserved);
+        assert_eq!(bc_after.load_rollup_lock("L2", "lock-compact-1").unwrap().bb_lamports, 100 * LAMPORTS_PER_BB);
+        assert_eq!(bc_after.load_rollup_state_root("L2", 1), Some(root_1));
+        assert_eq!(bc_after.get_cumulative_exit("exit-bob-1").unwrap(), 20 * LAMPORTS_PER_BB);
+        assert!(bc_after.is_bridge_tx_processed("ext-sol-sig-1"));
+        assert_eq!(bc_after.load_active_nonces(0).len(), 1);
+        assert!(bc_after.get_tx_by_id("tx-transfer-1").unwrap().is_some());
+
+        // Non-empty blocks 17 & 88 + tip slot 122 exist; historical empty slot 50 is gone
+        assert!(bc_after.load_block(17).unwrap().is_some());
+        assert!(bc_after.load_block(88).unwrap().is_some());
+        assert!(bc_after.load_block(50).unwrap().is_none());
+        assert_eq!(bc_after.recover_chain_tip().unwrap(), Some((122, format!("{:064x}", 122u64))));
+    }
+
+    #[test]
+    fn chain_tip_checkpoint_recovers_slot_and_hash_across_empty_slots() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().to_str().unwrap();
+
+        {
+            let bc = ConcurrentBlockchain::new(db_path).unwrap();
+            assert_eq!(bc.recover_chain_tip().unwrap(), None);
+            bc.save_chain_tip(8_133_500, "deadbeefcafebabe", 1_795_700_000).unwrap();
+        }
+        {
+            let bc2 = ConcurrentBlockchain::new(db_path).unwrap();
+            assert_eq!(
+                bc2.recover_chain_tip().unwrap(),
+                Some((8_133_500, "deadbeefcafebabe".to_string()))
+            );
+            assert_eq!(bc2.latest_block_slot().unwrap(), Some(8_133_500));
+        }
+    }
+
+    #[test]
+    fn consume_rollup_lock_enforces_composite_key_creator_lamports_and_intent() {
+        let dir = tempdir().unwrap();
+        let bc = ConcurrentBlockchain::new(dir.path().to_str().unwrap()).unwrap();
+        let alice = "Alice11111111111111111111111111111111111111";
+        let bob = "Bob2222222222222222222222222222222222222222";
+        let vault_l2 = crate::svm::pda::rollup_vault_address("L2");
+        let vault_l5 = crate::svm::pda::rollup_vault_address("L5");
+        bc.mint_lamports(alice, 300 * LAMPORTS_PER_BB).unwrap();
+
+        let rec_l2 = RollupLockRecord {
+            lock_id: "lock-shared-id".into(),
+            rollup_id: "L2".into(),
+            creator_address: alice.into(),
+            bb_lamports: 100 * LAMPORTS_PER_BB,
+            token_symbol_hint: None,
+            locked_at: 1_700_000_000,
+            vault_address: vault_l2.clone(),
+            consumed: false,
+            consume_intent: None,
+        };
+        bc.atomic_rollup_lock_bb(alice, &vault_l2, 100 * LAMPORTS_PER_BB, &rec_l2).unwrap();
+
+        // Cross-rollup lookup and consume must fail (isolated by `(rollup_id, lock_id)`)
+        assert!(bc.load_rollup_lock("L5", "lock-shared-id").is_none());
+        assert!(bc.consume_rollup_lock("L5", "lock-shared-id", alice, 100 * LAMPORTS_PER_BB, "bet:M1").is_err());
+
+        // Same lock_id in a different rollup is isolated and does not collide with L2
+        let rec_l5 = RollupLockRecord {
+            lock_id: "lock-shared-id".into(),
+            rollup_id: "L5".into(),
+            creator_address: alice.into(),
+            bb_lamports: 50 * LAMPORTS_PER_BB,
+            token_symbol_hint: None,
+            locked_at: 1_700_000_001,
+            vault_address: vault_l5.clone(),
+            consumed: false,
+            consume_intent: None,
+        };
+        bc.atomic_rollup_lock_bb(alice, &vault_l5, 50 * LAMPORTS_PER_BB, &rec_l5).unwrap();
+        assert_eq!(bc.load_rollup_lock("L2", "lock-shared-id").unwrap().bb_lamports, 100 * LAMPORTS_PER_BB);
+        assert_eq!(bc.load_rollup_lock("L5", "lock-shared-id").unwrap().bb_lamports, 50 * LAMPORTS_PER_BB);
+
+        // Wrong creator must fail inside ACID txn and leave lock unconsumed
+        let wrong_creator = bc.consume_rollup_lock("L2", "lock-shared-id", bob, 100 * LAMPORTS_PER_BB, "bet:M1");
+        assert!(wrong_creator.unwrap_err().starts_with("creator_mismatch:"));
+        assert!(!bc.load_rollup_lock("L2", "lock-shared-id").unwrap().consumed);
+
+        // Wrong lamports must fail inside ACID txn and leave lock unconsumed
+        let wrong_amt = bc.consume_rollup_lock("L2", "lock-shared-id", alice, 99 * LAMPORTS_PER_BB, "bet:M1");
+        assert!(wrong_amt.unwrap_err().starts_with("lamports_mismatch:"));
+        assert!(!bc.load_rollup_lock("L2", "lock-shared-id").unwrap().consumed);
+
+        // Empty intent must fail
+        let empty_intent = bc.consume_rollup_lock("L2", "lock-shared-id", alice, 100 * LAMPORTS_PER_BB, "   ");
+        assert!(empty_intent.unwrap_err().starts_with("invalid_intent:"));
+
+        // Valid consume persists consume_intent atomically and leaves L5 untouched
+        let updated = bc.consume_rollup_lock("L2", "lock-shared-id", alice, 100 * LAMPORTS_PER_BB, "bet:M1").unwrap();
+        assert!(updated.consumed);
+        assert_eq!(updated.consume_intent.as_deref(), Some("bet:M1"));
+        assert!(!bc.load_rollup_lock("L5", "lock-shared-id").unwrap().consumed);
+
+        let loaded = bc.load_rollup_lock("L2", "lock-shared-id").unwrap();
+        assert!(loaded.consumed);
+        assert_eq!(loaded.consume_intent.as_deref(), Some("bet:M1"));
+
+        // Replay must fail with already_consumed
+        let replay = bc.consume_rollup_lock("L2", "lock-shared-id", alice, 100 * LAMPORTS_PER_BB, "refund:lock-shared-id");
+        assert_eq!(replay.unwrap_err(), "already_consumed");
+    }
+
+    #[test]
+    fn consume_rollup_lock_migrates_legacy_bare_key_and_enforces_ownership() {
+        let dir = tempdir().unwrap();
+        let bc = ConcurrentBlockchain::new(dir.path().to_str().unwrap()).unwrap();
+        let alice = "Alice11111111111111111111111111111111111111";
+        let bob = "Bob2222222222222222222222222222222222222222";
+        let legacy_rec = RollupLockRecord {
+            lock_id: "legacy-lock-1".into(),
+            rollup_id: "L2".into(),
+            creator_address: alice.into(),
+            bb_lamports: 42 * LAMPORTS_PER_BB,
+            token_symbol_hint: None,
+            locked_at: 1_700_000_000,
+            vault_address: crate::svm::pda::rollup_vault_address("L2"),
+            consumed: false,
+            consume_intent: None,
+        };
+        // Insert under legacy bare key directly to simulate pre-upgrade dev.redb row
+        let bytes = serde_json::to_vec(&legacy_rec).unwrap();
+        let wtxn = bc.db.begin_write().unwrap();
+        {
+            let mut tbl = wtxn.open_table(ROLLUP_LIQUIDITY_LOCKS).unwrap();
+            tbl.insert("legacy-lock-1", bytes.as_slice()).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        assert!(bc.load_rollup_lock("L5", "legacy-lock-1").is_none());
+        assert!(bc.load_rollup_lock("L2", "legacy-lock-1").is_some());
+        assert!(bc.consume_rollup_lock("L5", "legacy-lock-1", alice, 42 * LAMPORTS_PER_BB, "bet:M1").unwrap_err().starts_with("rollup_mismatch:"));
+        assert!(bc.consume_rollup_lock("L2", "legacy-lock-1", bob, 42 * LAMPORTS_PER_BB, "bet:M1").unwrap_err().starts_with("creator_mismatch:"));
+
+        let consumed = bc.consume_rollup_lock("L2", "legacy-lock-1", alice, 42 * LAMPORTS_PER_BB, "bet:M1").unwrap();
+        assert!(consumed.consumed);
+        // Legacy bare key must be migrated to composite key and removed
+        let rtxn = bc.db.begin_read().unwrap();
+        let tbl = rtxn.open_table(ROLLUP_LIQUIDITY_LOCKS).unwrap();
+        assert!(tbl.get("legacy-lock-1").unwrap().is_none());
+        assert!(tbl.get("L2:legacy-lock-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn hot_backup_creates_integrity_verified_snapshot_while_db_is_open_and_rotates() {
+        let dir = tempdir().unwrap();
+        let live_dir = dir.path().join("live");
+        let bak_path = dir.path().join("dev.redb.bak");
+        let bc = ConcurrentBlockchain::new(live_dir.to_str().unwrap()).unwrap();
+
+        let alice = "Alice11111111111111111111111111111111111111";
+        let vault = crate::svm::pda::rollup_vault_address("L2");
+        bc.mint_lamports(alice, 250 * LAMPORTS_PER_BB).unwrap();
+        let rec = RollupLockRecord {
+            lock_id: "lock-bak-1".into(),
+            rollup_id: "L2".into(),
+            creator_address: alice.into(),
+            bb_lamports: 100 * LAMPORTS_PER_BB,
+            token_symbol_hint: None,
+            locked_at: 1_700_000_000,
+            vault_address: vault.clone(),
+            consumed: false,
+            consume_intent: None,
+        };
+        bc.atomic_rollup_lock_bb(alice, &vault, 100 * LAMPORTS_PER_BB, &rec).unwrap();
+        bc.store_rollup_state_root("L2", 1, [0x77u8; 32]).unwrap();
+
+        // First hot backup while `bc` holds live Windows exclusive writer lock
+        let sz1 = bc.backup_database(bak_path.to_str().unwrap()).unwrap();
+        assert!(sz1 > 0);
+        assert!(!dir.path().join("dev.redb.bak.tmp").exists());
+
+        // Second hot backup rotates atomically over existing `.bak` after new mutation
+        bc.store_rollup_state_root("L2", 2, [0x88u8; 32]).unwrap();
+        let sz2 = bc.backup_database(bak_path.to_str().unwrap()).unwrap();
+        assert!(sz2 > 0);
+        assert!(!dir.path().join("dev.redb.bak.tmp").exists());
+        assert!(!dir.path().join("dev.redb.bak.prev").exists());
+
+        // Restore drill: open snapshot copy directly (ending in `.redb`) while live DB stays open
+        let restored_path = dir.path().join("restored.redb");
+        std::fs::copy(&bak_path, &restored_path).unwrap();
+        let restored = ConcurrentBlockchain::new(restored_path.to_str().unwrap()).unwrap();
+        assert_eq!(restored.get_balance_lamports(alice), 150 * LAMPORTS_PER_BB);
+        assert_eq!(restored.get_balance_lamports(&vault), 100 * LAMPORTS_PER_BB);
+        assert_eq!(restored.load_rollup_lock("L2", "lock-bak-1").unwrap().bb_lamports, 100 * LAMPORTS_PER_BB);
+        assert_eq!(restored.load_rollup_state_root("L2", 2), Some([0x88u8; 32]));
+        // Monotonicity holds on restored DB (replaying batch 2 or 1 must fail)
+        assert!(restored.store_rollup_state_root("L2", 2, [0x99u8; 32]).is_err());
+        assert!(restored.store_rollup_state_root("L2", 1, [0x99u8; 32]).is_err());
     }
 }

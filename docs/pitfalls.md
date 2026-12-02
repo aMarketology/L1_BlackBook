@@ -98,11 +98,9 @@ send, gets `400 Request expired`. Sign-and-send immediately.
 
 ---
 
-## 10. Nonce must be fresh & unique
+## 10. Nonce must be fresh & unique (persisted across restarts)
 
-Reused nonce → `409 Conflict`. Nonces are scoped per `action:from`. Generate a
-new nonce per request (e.g. `crypto.randomUUID()`); do not reuse across retries
-unless you intend the request to be idempotent-but-rejected.
+Reused nonce → `409 Conflict`. Nonces are scoped per action + wallet, checked **after** Ed25519 signature verification, inserted atomically into `state.used_nonces`, and persisted write-through to ReDB (`USED_NONCES`) so replays across a node restart still fail closed. Generate a fresh nonce (`crypto.randomUUID()`) per request.
 
 ---
 
@@ -130,19 +128,10 @@ built from the string-concatenation form will not verify.
 
 ---
 
-## 14. L2 market engine is binary-only (YES/NO)
+## 14. Legacy `/escrow/*` HTTP & gRPC routes are retired
 
-`sequencer/l2/src/markets.ts` types `BetSide = 'YES' | 'NO'` and
-`MarketOutcome = 'YES' | 'NO'`. N-way outcomes (e.g. MLS Survivor elimination
-pools, Amazing Race winner) cannot be expressed without extending the market
-engine. This is L2-scope but blocks the upcoming event use-cases.
+All legacy `/escrow/deposit`, `/escrow/withdraw`, `/escrow/status`, `/escrow/contest/:id` HTTP routes and per-contest gRPC escrow RPCs (`InitContestReserve`, `SubmitMerkleRoot`, `GetContestStatus`, `DistributePayouts`) have been retired. Clients and SDKs must exclusively use the Universal Rollup Hub (`/rollup/L2/lock_bb`, `/locks/:id/consume`, `/submit_root`, `/settle_payouts`, `/exit`) and `GET /da/L2/pool`.
 
-## 15. L2 market creation is unauthenticated (TODO in code)
+## 15. Cumulative Merkle roots must be strictly monotonic
 
-`sequencer/l2/src/server.ts` `POST /markets` has an explicit
-`// TODO: restrict to oracle / admin key in production`. Any caller who can
-reach the sequencer can create a market with an arbitrary `market_id` /
-`question`. Until this is gated, the market registry is not trust-minimized.
-`/markets/:id/lock` and `/markets/:id/resolve` are also not yet oracle-gated in
-the same way (`lock` has no auth at all; `resolve` checks the sequencer key but
-the market creator is unrestricted).
+`ROLLUP_CONSUMED_EXITS` on L1 tracks each wallet's **cumulative withdrawn lamports** (`withdrawable = proven_lamports - already_withdrawn`), not a per-batch delta. Every root submitted to `POST /rollup/L2/submit_root` must include all wallets in `LIFETIME_EXITS_TABLE` with monotonically non-decreasing balances (`verify_cumulative_snapshot_monotonic` enforces this fail-closed on L2). Dropping a wallet or shrinking its cumulative total makes its unclaimed balance unpayable.

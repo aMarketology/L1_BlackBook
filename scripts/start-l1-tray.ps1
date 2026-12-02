@@ -1,7 +1,7 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$repo = "C:\Users\maxd1\Documents\GitHub\blackbook-wallet\L1_BlackBook"
+$repo = "C:\Users\maxd1\Documents\GitHub\L1_BlackBook"
 $iconPath = Join-Path $repo "1 (1).png"
 $tailScript = Join-Path $repo "scripts\tail-l1-log.ps1"
 

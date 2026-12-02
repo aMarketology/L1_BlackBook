@@ -534,13 +534,20 @@ impl SvmAccountsDB {
         self.dirty.inner.len()
     }
 
-    /// Compute total lamports across all hot-state accounts.
+    /// Compute total circulating `$BB` lamports across all System-owned accounts.
     ///
-    /// Used by proof-of-reserves: the sum must equal total BB supply × LAMPORTS_PER_BB.
+    /// Excludes executable program markers and SPL Token metadata/ATA accounts
+    /// (whose SOL-compatibility rent-exempt marker lamports are non-spendable
+    /// metadata, not `$BB` supply), ensuring exact 1:1 proof-of-reserves.
     pub fn total_lamports(&self) -> u64 {
         use solana_sdk::account::ReadableAccount;
+        let system_owner = solana_sdk::system_program::id();
         self.hot_state
             .iter()
+            .filter(|e| {
+                let acct = e.value();
+                !acct.executable() && *acct.owner() == system_owner
+            })
             .map(|e| e.value().lamports())
             .fold(0u64, |acc, l| acc.saturating_add(l))
     }

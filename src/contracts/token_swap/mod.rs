@@ -148,12 +148,13 @@ pub async fn swap_bb_for_usdc_handler(
 
     // ── ATOMIC NONCE REPLAY GUARD ──
     let nonce_key = format!("swap:bb_usdc:{}:{}", req.wallet_address, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
+    match state.used_nonces.entry(nonce_key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(_) => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "Nonce already used" })));
         }
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
         }
     }
 
@@ -183,6 +184,25 @@ pub async fn swap_bb_for_usdc_handler(
             StatusCode::INTERNAL_SERVER_ERROR
         };
         return (code, Json(serde_json::json!({ "error": e })));
+    }
+
+    // ── RECORD POH RECEIPT FOR SUBSCRIBE_BALANCES ──
+    {
+        use crate::protocol::{Transaction as ProtoTx, TxData};
+        let swap_tx_id = uuid::Uuid::new_v4().to_string();
+        let proto_tx = ProtoTx {
+            hash: swap_tx_id.clone(),
+            from: req.wallet_address.clone(),
+            timestamp: now,
+            data: TxData::TransferBb {
+                to: pool_address.clone(),
+                amount: req.bb_amount,
+            },
+            signature: req.signature.clone(),
+            signer_pubkey: req.public_key.clone(),
+        };
+        state.poh.write().queue_transaction(swap_tx_id);
+        state.block_producer.record_executed_transaction(proto_tx);
     }
 
     info!(
@@ -235,12 +255,13 @@ pub async fn swap_usdc_for_bb_handler(
 
     // ── ATOMIC NONCE REPLAY GUARD ──
     let nonce_key = format!("swap:usdc_bb:{}:{}", req.wallet_address, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
+    match state.used_nonces.entry(nonce_key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(_) => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "Nonce already used" })));
         }
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
         }
     }
 
@@ -270,6 +291,25 @@ pub async fn swap_usdc_for_bb_handler(
             StatusCode::INTERNAL_SERVER_ERROR
         };
         return (code, Json(serde_json::json!({ "error": e })));
+    }
+
+    // ── RECORD POH RECEIPT FOR SUBSCRIBE_BALANCES ──
+    {
+        use crate::protocol::{Transaction as ProtoTx, TxData};
+        let swap_tx_id = uuid::Uuid::new_v4().to_string();
+        let proto_tx = ProtoTx {
+            hash: swap_tx_id.clone(),
+            from: pool_address.clone(),
+            timestamp: now,
+            data: TxData::TransferBb {
+                to: req.wallet_address.clone(),
+                amount: net_bb_output,
+            },
+            signature: req.signature.clone(),
+            signer_pubkey: req.public_key.clone(),
+        };
+        state.poh.write().queue_transaction(swap_tx_id);
+        state.block_producer.record_executed_transaction(proto_tx);
     }
 
     info!(

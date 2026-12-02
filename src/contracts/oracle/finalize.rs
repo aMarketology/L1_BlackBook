@@ -20,13 +20,16 @@ use crate::storage::PendingRootStatus;
 /// How often the finalize loop checks for ready-to-finalize roots (seconds).
 const FINALIZE_POLL_SECS: u64 = 30;
 
-/// Spawn the finalize background task.
+/// Spawn the supervised finalize background task (restarts automatically on panic).
 pub fn spawn_finalize_task(state: AppState) {
-    tokio::spawn(async move {
-        info!("🔮 Oracle finalize task started (poll every {}s)", FINALIZE_POLL_SECS);
-        loop {
-            tokio::time::sleep(Duration::from_secs(FINALIZE_POLL_SECS)).await;
-            finalize_ready_roots(&state).await;
+    info!("🔮 Oracle finalize task started (poll every {}s, supervised)", FINALIZE_POLL_SECS);
+    crate::spawn_supervised("oracle_finalize", move || {
+        let st = state.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(FINALIZE_POLL_SECS)).await;
+                finalize_ready_roots(&st).await;
+            }
         }
     });
 }

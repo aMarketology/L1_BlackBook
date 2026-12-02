@@ -295,3 +295,34 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         .fold(0u8, |acc, (x, y)| acc | (x ^ y))
         == 0
 }
+
+#[cfg(test)]
+mod webhook_auth_tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_rejects_mismatched_and_forged_secrets() {
+        assert!(constant_time_eq("secret-token-123", "secret-token-123"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-124"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-12"));
+        assert!(!constant_time_eq("", "secret-token-123"));
+    }
+
+    #[test]
+    fn alchemy_hmac_verification_matches_valid_and_rejects_forged_payload() {
+        type HmacSha256 = Hmac<Sha256>;
+        let secret = "alchemy-signing-secret";
+        let payload = br#"{"event":{"activity":[{"hash":"0xabc"}]}}"#;
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(payload);
+        let valid_sig = hex::encode(mac.finalize().into_bytes());
+
+        // Tampered payload produces a different digest and fails constant_time_eq
+        let forged_payload = br#"{"event":{"activity":[{"hash":"0xdef"}]}}"#;
+        let mut mac2 = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac2.update(forged_payload);
+        let forged_computed = hex::encode(mac2.finalize().into_bytes());
+
+        assert!(!constant_time_eq(&forged_computed, &valid_sig));
+    }
+}

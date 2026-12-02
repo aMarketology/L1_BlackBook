@@ -55,8 +55,6 @@ TRANSFER:        "{from}:{to}:{amount}:{ts}:{nonce}"
 SWAP_BB_USDC:    "SWAP_BB_USDC:{wallet}:{bb_amount}:{ts}:{nonce}"
 SWAP_USDC_BB:    "SWAP_USDC_BB:{wallet}:{usdc_amount}:{ts}:{nonce}"
 FAUCET:          "FAUCET:{addr}:{amount}:{ts}:{nonce}"
-ESCROW_DEPOSIT:  "ESCROW_DEPOSIT:{wallet}:{amount_lamports}:{ts}:{nonce}"
-ESCROW_WITHDRAW: "ESCROW_WITHDRAW:{market_id}:{wallet}:{amount_lamports}:{ts}:{nonce}"
 DEPOSIT_REQUEST: "DEPOSIT_REQUEST:{wallet}:{external_tx_hash}:{amount_micro}:{asset}:{ts}:{nonce}"
 CLAIM_DEPOSIT:   "CLAIM_DEPOSIT:{wallet}:{external_tx_hash}:{ts}:{nonce}"
 WITHDRAW_REQUEST:"WITHDRAW_REQUEST:{wallet}:{solana_dest}:{wusdt_amount_micro}:{ts}:{nonce}"
@@ -65,10 +63,11 @@ CLAIM_ATTESTATION:"CLAIM_ATTESTATION:{wallet}:{poh_slot}:{amount_usdt_micro}:{ts
 NFT_TRANSFER:    "NFT_TRANSFER:{from}:{collection_id}:{token_id}:{from}:{to}:{ts}:{nonce}"
 
 # Rollup Hub
-ROLLUP_LOCK_BB:   "ROLLUP_LOCK_BB:{rollup_id}:{wallet}:{bb_lamports}:{symbol_hint}:{ts}:{nonce}"
-ROLLUP_SUBMIT_ROOT:"ROLLUP_SUBMIT_ROOT:{rollup_id}:{batch_id}:{merkle_root_hex}:{ts}"
-ROLLUP_EXIT:      "ROLLUP_EXIT:{rollup_id}:{asset_type}:{address}:{batch_id}:{ts}:{nonce}"
-CONSUME_LOCK:     "CONSUME_LOCK:{rollup_id}:{lock_id}:{ts}"
+ROLLUP_LOCK_BB:        "ROLLUP_LOCK_BB:{rollup_id}:{wallet}:{bb_lamports}:{symbol_hint}:{ts}:{nonce}"
+CONSUME_LOCK:          "CONSUME_LOCK:{rollup_id}:{lock_id}:{ts}"
+ROLLUP_SUBMIT_ROOT:    "ROLLUP_SUBMIT_ROOT:{rollup_id}:{batch_id}:{merkle_root_hex}:{ts}"
+ROLLUP_SETTLE_PAYOUTS: "ROLLUP_SETTLE_PAYOUTS:{rollup_id}:{batch_id}:{payout_count}:{ts}"
+ROLLUP_EXIT:           "ROLLUP_EXIT:{rollup_id}:{asset_type}:{address}:{batch_id}:{ts}:{nonce}"
 
 # Oracle
 ORACLE_SUBMIT:    "ORACLE_SUBMIT:{rollup_id}:{market_id}:{outcome}:{merkle_root_hex}:{batch_id}:{ts}:{nonce}"
@@ -115,11 +114,10 @@ lamports).
 
 ## Replay & nonce rules
 
-- Nonce key: `"{ACTION}:{from}:{nonce}"` (or `transfer:{addr}:{nonce}`,
-  `faucet:{addr}:{nonce}`).
-- Stored in `state.used_nonces: DashMap<String, u64>` using the atomic `entry()`
-  API — no TOCTOU window.
-- Nonces are pruned when the map exceeds 100k entries (older than 120s).
+- Nonce key: `"{ACTION}:{from}:{nonce}"` (or endpoint-scoped prefixes such as `rollup_lock:L2:{wallet}:{nonce}`, `rollup_exit:{wallet}:{nonce}`, `swap:bb_usdc:{wallet}:{nonce}`).
+- Signature verification ALWAYS runs **before** consuming the nonce so unauthenticated spam cannot pollute the nonce store.
+- Stored atomically in `state.used_nonces: DashMap<String, u64>` via `entry()` AND persisted write-through to ReDB (`USED_NONCES` table via `record_used_nonce`) so nonces cannot be replayed across an L1 restart.
+- Expired nonces are pruned on boot (`prune_expired_nonces(600)`) and when the hot map exceeds 100k entries.
 - Generate a fresh nonce (e.g. `crypto.randomUUID()`) per request.
 
 ## Rate limiting

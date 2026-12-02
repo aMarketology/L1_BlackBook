@@ -282,31 +282,14 @@ impl ValidatorRelay for WriterRelayService {
         Ok(Response::new(Box::pin(stream) as Self::CatchupBlocksStream))
     }
 
-    /// Forward a transaction from Reader → Writer's mempool
+    /// Forward a transaction from Reader → Writer's mempool (DISABLED — ACID HTTP only)
     async fn forward_transaction(
         &self,
-        request: Request<ForwardTransactionRequest>,
+        _request: Request<ForwardTransactionRequest>,
     ) -> Result<Response<ForwardTransactionResponse>, Status> {
-        let req = request.into_inner();
-
-        let tx: Transaction = serde_json::from_str(&req.tx_json)
-            .map_err(|e| Status::invalid_argument(format!("Invalid tx JSON: {}", e)))?;
-
-        let tx_id = tx.hash.clone();
-        info!("📨 Forwarded tx {} from reader '{}'", &tx_id[..tx_id.len().min(16)], req.reader_id);
-
-        match self.block_producer.submit_transaction(tx) {
-            Ok(id) => Ok(Response::new(ForwardTransactionResponse {
-                success: true,
-                error: String::new(),
-                tx_id: id,
-            })),
-            Err(e) => Ok(Response::new(ForwardTransactionResponse {
-                success: false,
-                error: e,
-                tx_id: String::new(),
-            })),
-        }
+        Err(Status::unimplemented(
+            "Disabled: use signed ACID HTTP endpoints",
+        ))
     }
 
     /// Status query
@@ -350,4 +333,44 @@ pub fn create_relay(
         validator_id,
     );
     (service, block_tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use parking_lot::RwLock;
+
+    #[tokio::test]
+    async fn forward_transaction_returns_unimplemented_without_parsing_or_mutating() {
+        let tmp = std::env::temp_dir().join(format!("l1_relay_test_{}.redb", uuid::Uuid::new_v4()));
+        let bc = ConcurrentBlockchain::new(tmp.to_str().unwrap()).expect("temp redb");
+        let current_slot = Arc::new(AtomicU64::new(0));
+        let poh = crate::runtime::create_poh_service(crate::runtime::PoHConfig::default());
+        let sched = Arc::new(RwLock::new(crate::runtime::LeaderSchedule::new()));
+        let bp = Arc::new(BlockProducer::new(
+            bc.clone(),
+            poh,
+            sched,
+            current_slot,
+            "test-validator".to_string(),
+        ));
+        let (block_tx, _rx) = broadcast::channel(16);
+        let (svc, _) = create_relay(bp, bc.clone(), "test-validator".to_string(), block_tx);
+
+        // Even malformed / malicious JSON must be rejected immediately with Unimplemented
+        // without parsing `tx_json` or mutating any account balance.
+        let req = Request::new(ForwardTransactionRequest {
+            reader_id: "untrusted-peer".to_string(),
+            tx_json: r#"{"hash":"h1","from":"attacker","timestamp":1,"data":{"DepositUsdt":{"usdt_amount":999999999,"external_tx_hash":null}},"signature":"","signer_pubkey":""}"#.to_string(),
+        });
+        let err = ValidatorRelay::forward_transaction(&svc, req)
+            .await
+            .expect_err("forward_transaction must reject all calls");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.message(), "Disabled: use signed ACID HTTP endpoints");
+        assert_eq!(bc.get_balance_lamports("attacker"), 0);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

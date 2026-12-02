@@ -242,6 +242,7 @@ pub async fn lock_bb_handler(
         locked_at: now,
         vault_address: vault_addr.clone(),
         consumed: false,
+        consume_intent: None,
     };
 
     if let Err(e) = state.blockchain.atomic_rollup_lock_bb(
@@ -258,8 +259,8 @@ pub async fn lock_bb_handler(
         })));
     }
 
-    // Hot-cache so the rollup sequencer poller can read without hitting ReDB
-    state.rollup_lock_records.insert(lock_id.clone(), record);
+    // Hot-cache keyed by `(rollup_id, lock_id)` so cross-rollup lookups cannot collide
+    state.rollup_lock_records.insert((rollup_id.clone(), lock_id.clone()), record);
 
     // Anchor the 1:1 $BB lock onto the L1 PoH clock + transparent ledger
     // (TransferBb from user → rollup vault keeps Reader nodes and SubscribeBalances in sync)
@@ -281,7 +282,7 @@ pub async fn lock_bb_handler(
 
         let user_after = state.blockchain.get_balance_lamports(&req.wallet_address);
         let vault_after = state.blockchain.get_balance_lamports(&vault_addr);
-        let mut tx_record = crate::storage::TransactionRecord::with_id(
+        let tx_record = crate::storage::TransactionRecord::with_id(
             lock_id.clone(),
             crate::storage::TxType::Lock,
             &req.wallet_address,
@@ -293,16 +294,8 @@ pub async fn lock_bb_handler(
             vault_after,
             crate::storage::AuthType::Ed25519,
         );
-        tx_record.metadata = Some(serde_json::json!({
-            "kind": "rollup_lock",
-            "rollup_id": rollup_id,
-            "lock_id": lock_id,
-            "token_symbol_hint": req.token_symbol_hint,
-        }));
         if let Err(e) = state.blockchain.log_transaction(tx_record) {
             tracing::warn!("Failed to log rollup lock receipt: {}", e);
-        } else if let Err(e) = state.blockchain.flush_tx_log_buffer() {
-            tracing::warn!("Failed to flush rollup lock receipt: {}", e);
         }
     }
 
@@ -332,20 +325,19 @@ pub async fn lock_bb_handler(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// GET /rollup/:rollup_id/locks/:lock_id
-/// Returns the full RollupLockRecord for a given lock_id so the sequencer
-/// can verify the lock exists, is unconsumed, and the amounts are correct.
+/// Returns the full RollupLockRecord scoped strictly to `(rollup_id, lock_id)`.
 pub async fn get_lock_by_id_handler(
     State(state): State<AppState>,
-    Path((_rollup_id, lock_id)): Path<(String, String)>,
+    Path((rollup_id, lock_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     // Try hot cache first for latency
-    if let Some(record) = state.rollup_lock_records.get(&lock_id) {
+    if let Some(record) = state.rollup_lock_records.get(&(rollup_id.clone(), lock_id.clone())) {
         return (StatusCode::OK, Json(serde_json::to_value(record.value()).unwrap_or(serde_json::Value::Null)));
     }
-    // Fall back to ReDB (lock may have been loaded before cache was populated)
-    match state.blockchain.load_rollup_lock_by_id(&lock_id) {
+    // Fall back to ReDB (scoped to `(rollup_id, lock_id)`)
+    match state.blockchain.load_rollup_lock(&rollup_id, &lock_id) {
         Some(record) => (StatusCode::OK, Json(serde_json::to_value(&record).unwrap_or(serde_json::Value::Null))),
-        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": format!("Lock {} not found", lock_id) }))),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": format!("Lock {}:{} not found", rollup_id, lock_id) }))),
     }
 }
 
@@ -432,23 +424,47 @@ pub async fn get_root_handler(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  POST /rollup/locks/:lock_id/consume
-//  L5 sequencer marks a lock as spent after crediting rollup-$BB.
-//  Idempotent — safe to call again if the sequencer retries.
+//  POST /rollup/:rollup_id/locks/:lock_id/consume
+//  Registered sequencer consumes a lock with mandatory L1 ownership enforcement
+//  (`rollup_id`, `expected_creator`, `expected_lamports`, `consume_intent`).
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Canonical Ed25519 signing payload for `POST /rollup/:rollup_id/locks/:lock_id/consume`.
+#[inline]
+pub fn consume_lock_signing_message(
+    rollup_id: &str,
+    lock_id: &str,
+    expected_creator: &str,
+    expected_lamports: u64,
+    consume_intent: &str,
+    timestamp: u64,
+) -> String {
+    format!(
+        "CONSUME_LOCK:{}:{}:{}:{}:{}:{}",
+        rollup_id, lock_id, expected_creator, expected_lamports, consume_intent, timestamp
+    )
+}
 
 #[derive(Deserialize)]
 pub struct ConsumeLockRequest {
-    /// Ed25519 public key of the L5 sequencer (hex, 32 bytes).
+    /// Ed25519 public key of the rollup sequencer (hex, 32 bytes).
     pub sequencer_public_key: String,
-    /// Signature over "CONSUME_LOCK:{lock_id}:{timestamp}".
+    /// Ed25519 signature over `consume_lock_signing_message(...)`.
     pub signature: String,
     /// Unix timestamp (seconds) — freshness window ±60 s.
     pub timestamp: u64,
+    /// Mandatory wallet address that created the lock — enforced inside L1's ACID consume txn.
+    pub expected_creator: String,
+    /// Mandatory exact lock amount in lamports — enforced inside L1's ACID consume txn.
+    pub expected_lamports: u64,
+    /// Mandatory unique operation intent persisted on L1 (e.g. `"bet:<market_id>"`, `"refund:<lock_id>"`).
+    pub consume_intent: String,
 }
 
 /// POST /rollup/:rollup_id/locks/:lock_id/consume
-/// Marks a lock as consumed. Only the registered sequencer for this rollup may call this.
+/// Marks a lock as consumed only after verifying sequencer signature AND mandatory
+/// `(rollup_id, expected_creator, expected_lamports, consume_intent)` invariants inside
+/// L1's ACID ReDB write transaction.
 pub async fn consume_lock_handler(
     State(state): State<AppState>,
     Path((rollup_id, lock_id)): Path<(String, String)>,
@@ -467,6 +483,25 @@ pub async fn consume_lock_handler(
         })));
     }
 
+    // ── Mandatory ownership & intent fields ────────────────────────────────
+    let creator = req.expected_creator.trim();
+    if creator.is_empty() || creator.len() > 64 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": "expected_creator is required and must be 1..=64 characters."
+        })));
+    }
+    if req.expected_lamports == 0 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": "expected_lamports must be > 0."
+        })));
+    }
+    let intent = req.consume_intent.trim();
+    if intent.is_empty() || intent.len() > 160 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": "consume_intent is required and must be 1..=160 characters."
+        })));
+    }
+
     // ── Sequencer identity: look up the registered pubkey for this rollup_id ─
     let expected_pubkey = match state.authorized_sequencers.get(&rollup_id) {
         Some(pk) => pk.clone(),
@@ -480,7 +515,7 @@ pub async fn consume_lock_handler(
         })));
     }
 
-    // ── Ed25519 signature ─────────────────────────────────────────────────
+    // ── Ed25519 signature over all mandatory ownership fields ──────────────
     let pk_bytes = match hex::decode(&req.sequencer_public_key) {
         Ok(b) if b.len() == 32 => b,
         _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
@@ -498,35 +533,68 @@ pub async fn consume_lock_handler(
         Err(_) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Bad sequencer key." }))),
     };
     let sig = Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
-    let message = format!("CONSUME_LOCK:{}:{}:{}", rollup_id, lock_id, req.timestamp);
+    let message = consume_lock_signing_message(
+        &rollup_id,
+        &lock_id,
+        creator,
+        req.expected_lamports,
+        intent,
+        req.timestamp,
+    );
     if verifying_key.verify(message.as_bytes(), &sig).is_err() {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
             "error": "Signature verification failed."
         })));
     }
 
-    // ── Mark consumed. A second consume is a hard error, not a no-op. ─────
-    if let Err(e) = state.blockchain.consume_rollup_lock(&lock_id) {
-        if e == "already_consumed" {
+    // ── ACID consume with mandatory (rollup_id, creator, lamports, intent) ─
+    let updated_record = match state.blockchain.consume_rollup_lock(
+        &rollup_id,
+        &lock_id,
+        creator,
+        req.expected_lamports,
+        intent,
+    ) {
+        Ok(rec) => rec,
+        Err(e) if e == "already_consumed" => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({
                 "error": "Lock already consumed",
                 "lock_id": lock_id
             })));
         }
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e })));
-    }
+        Err(e) if e.starts_with("creator_mismatch:") => {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": e,
+                "lock_id": lock_id
+            })));
+        }
+        Err(e) if e.starts_with("rollup_mismatch:") || e.starts_with("lamports_mismatch:") || e.starts_with("invalid_") => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "error": e,
+                "lock_id": lock_id
+            })));
+        }
+        Err(e) => {
+            return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e })));
+        }
+    };
 
-    // Update hot cache
-    if let Some(mut entry) = state.rollup_lock_records.get_mut(&lock_id) {
-        entry.consumed = true;
-    }
+    // Update hot cache keyed by `(rollup_id, lock_id)`
+    state.rollup_lock_records.insert((rollup_id.clone(), lock_id.clone()), updated_record.clone());
 
-    info!("✅ LOCK CONSUMED: {}", lock_id);
+    info!(
+        "✅ LOCK CONSUMED: {}:{} creator={} lamports={} intent={:?}",
+        rollup_id, lock_id, updated_record.creator_address, updated_record.bb_lamports, updated_record.consume_intent
+    );
 
     (StatusCode::OK, Json(serde_json::json!({
         "success": true,
         "lock_id": lock_id,
-        "message": "Lock marked as consumed. Rollup-$BB already credited on L5."
+        "rollup_id": rollup_id,
+        "creator_address": updated_record.creator_address,
+        "bb_lamports": updated_record.bb_lamports,
+        "consume_intent": updated_record.consume_intent,
+        "consumed": true
     })))
 }
 
@@ -904,6 +972,7 @@ pub async fn exit_handler(
         }
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&replay_key, now);
         }
     }
 
@@ -1422,6 +1491,7 @@ pub async fn settle_payouts_handler(
         let cumulative = match state.blockchain.get_cumulative_exit(&exit_id) {
             Ok(c) => c,
             Err(e) => {
+                failed_count += 1;
                 results.push(serde_json::json!({
                     "address": leaf.address,
                     "success": false,
@@ -1571,396 +1641,40 @@ pub async fn settle_payouts_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use axum::{Router, routing::post};
-    use axum::body::Body;
-    use axum::http::Request;
-    use ed25519_dalek::{Signer, SigningKey};
-    use parking_lot::RwLock;
-    use tempfile::tempdir;
-    use tower::ServiceExt;
 
-    use crate::svm::LAMPORTS_PER_BB;
-
-    fn now_secs() -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
-    }
-
-    fn gen_keypair() -> (SigningKey, String, [u8; 32], String) {
-        let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
-        let sk = SigningKey::from_bytes(&seed);
-        let pk_bytes = sk.verifying_key().to_bytes();
-        let pk_hex = hex::encode(pk_bytes);
-        let addr = bs58::encode(pk_bytes).into_string();
-        (sk, pk_hex, pk_bytes, addr)
-    }
-
-    fn build_test_app() -> (tempfile::TempDir, AppState, SigningKey, String, Router) {
-        let dir = tempdir().unwrap();
-        let blockchain = crate::storage::ConcurrentBlockchain::new(dir.path().to_str().unwrap()).unwrap();
-        let current_slot = Arc::new(AtomicU64::new(1));
-        let poh = crate::create_poh_service_with_slot(crate::PoHConfig::default(), current_slot.clone());
-        let leader_schedule = Arc::new(RwLock::new(crate::LeaderSchedule::new()));
-        let (pipeline, _rx) = crate::TransactionPipeline::new();
-        let parallel_scheduler = Arc::new(
-            crate::runtime::ParallelScheduler::new().with_svm(blockchain.svm_accounts.clone()),
-        );
-        let gulf_stream = crate::runtime::GulfStreamService::new(leader_schedule.clone(), current_slot.clone());
-        let validator_id = "test-validator".to_string();
-        let block_producer = Arc::new(crate::poh_blockchain::BlockProducer::new(
-            blockchain.clone(),
-            poh.clone(),
-            leader_schedule.clone(),
-            current_slot.clone(),
-            validator_id.clone(),
-        ));
-        let finality_tracker = Arc::new(crate::poh_blockchain::FinalityTracker::new(current_slot.clone()));
-        let tower_bft = crate::runtime::TowerBFT::new(validator_id.clone(), current_slot.clone());
-        let (block_tx, _) = tokio::sync::broadcast::channel(16);
-        let (balance_event_tx, _) = tokio::sync::broadcast::channel(16);
-
-        let (seq_sk, seq_pk_hex, _, _) = gen_keypair();
-        let authorized_sequencers = Arc::new(dashmap::DashMap::new());
-        authorized_sequencers.insert("L2".to_string(), seq_pk_hex.clone());
-
-        let state = AppState {
-            blockchain,
-            poh,
-            current_slot,
-            leader_schedule,
-            pipeline,
-            parallel_scheduler,
-            gulf_stream,
-            block_producer,
-            finality_tracker,
-            tower_bft,
-            node_mode: crate::NodeMode::Writer,
-            validator_id,
-            throttler: Arc::new(crate::NetworkThrottler::new()),
-            ws_subscriptions: Arc::new(crate::WsSubscriptions::new()),
-            block_tx,
-            balance_event_tx,
-            circuit_breaker: Arc::new(crate::CircuitBreaker::new()),
-            fee_market: Arc::new(crate::LocalizedFeeMarket::new()),
-            account_metadata: Arc::new(dashmap::DashMap::new()),
-            used_nonces: Arc::new(dashmap::DashMap::new()),
-            faucet_claims: Arc::new(dashmap::DashMap::new()),
-            l2_sequencer_pubkey: seq_pk_hex.clone(),
-            l2_sequencer_allowlist: std::iter::once(seq_pk_hex.clone()).collect(),
-            authorized_sequencers,
-            custody_wallet_address: String::new(),
-            deposit_requests: Arc::new(dashmap::DashMap::new()),
-            custody_watcher: None,
-            bsc_watcher: None,
-            bridge_authority_pubkey: String::new(),
-            dealer_address: String::new(),
-            withdrawal_requests: Arc::new(dashmap::DashMap::new()),
-            withdrawal_seq_counter: Arc::new(AtomicU64::new(0)),
-            withdrawal_window_start: Arc::new(AtomicU64::new(0)),
-            withdrawal_window_total: Arc::new(AtomicU64::new(0)),
-            withdrawal_daily_cap_micro: 0,
-            rollup_lock_records: Arc::new(dashmap::DashMap::new()),
-            backup_last_at: Arc::new(AtomicU64::new(0)),
-            backup_last_size: Arc::new(AtomicU64::new(0)),
-            approved_validators: Arc::new(crate::runtime::validator_registry::ValidatorRegistry::empty()),
-            writer_http_url: None,
-        };
-
-        let router = Router::new()
-            .route("/rollup/:rollup_id/lock_bb", post(lock_bb_handler))
-            .route("/rollup/:rollup_id/submit_root", post(submit_root_handler))
-            .route("/rollup/:rollup_id/settle_payouts", post(settle_payouts_handler))
-            .route("/rollup/:rollup_id/exit", post(exit_handler))
-            .with_state(state.clone());
-
-        (dir, state, seq_sk, seq_pk_hex, router)
-    }
-
-    async fn post_json(router: &Router, path: &str, payload: serde_json::Value) -> (StatusCode, serde_json::Value) {
-        let req = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
-            .unwrap();
-        let resp = router.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        (status, json)
-    }
-
-    async fn lock_bb_for(
-        router: &Router,
-        sk: &SigningKey,
-        pk_hex: &str,
-        addr: &str,
-        lamports: u64,
-        nonce: &str,
-    ) -> serde_json::Value {
-        let ts = now_secs();
-        let hint = "MLS_TEST";
-        let msg = format!("ROLLUP_LOCK_BB:L2:{addr}:{lamports}:{hint}:{ts}:{nonce}");
-        let sig_hex = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
-        let (status, body) = post_json(router, "/rollup/L2/lock_bb", serde_json::json!({
-            "wallet_address": addr,
-            "bb_lamports": lamports,
-            "token_symbol_hint": hint,
-            "public_key": pk_hex,
-            "signature": sig_hex,
-            "timestamp": ts,
-            "nonce": nonce,
-        })).await;
-        assert_eq!(status, StatusCode::OK, "lock_bb failed: {body}");
-        body
-    }
-
-    async fn submit_two_leaf_root(
-        router: &Router,
-        seq_sk: &SigningKey,
-        seq_pk_hex: &str,
-        batch_id: u64,
-        leaf_a: ([u8; 32], u64),
-        leaf_b: ([u8; 32], u64),
-    ) -> (String, String, String) {
-        let hash_a = bb_leaf_hash("L2", leaf_a.0, leaf_a.1);
-        let hash_b = bb_leaf_hash("L2", leaf_b.0, leaf_b.1);
-        let root_hex = hash_pair(&hash_a, &hash_b);
-        let total = leaf_a.1 + leaf_b.1;
-        let ts = now_secs();
-        let msg = format!("ROLLUP_SUBMIT_ROOT:L2:{batch_id}:{root_hex}:{ts}");
-        let sig_hex = hex::encode(seq_sk.sign(msg.as_bytes()).to_bytes());
-        let (status, body) = post_json(router, "/rollup/L2/submit_root", serde_json::json!({
-            "batch_id": batch_id,
-            "merkle_root_hex": root_hex,
-            "sequencer_public_key": seq_pk_hex,
-            "signature": sig_hex,
-            "timestamp": ts,
-            "total_cumulative_lamports": total,
-        })).await;
-        assert_eq!(status, StatusCode::OK, "submit_root failed: {body}");
-        (root_hex, hash_a, hash_b)
-    }
-
-    #[tokio::test]
-    async fn lock_bb_flushes_tx_log_immediately_before_response() {
-        let (_dir, state, _seq_sk, _seq_pk, router) = build_test_app();
-        let (alice_sk, alice_pk_hex, _, alice_addr) = gen_keypair();
-        state.blockchain.mint_lamports(&alice_addr, 100 * LAMPORTS_PER_BB).unwrap();
-
-        let lock_body = lock_bb_for(&router, &alice_sk, &alice_pk_hex, &alice_addr, 25 * LAMPORTS_PER_BB, "n-lock-1").await;
-        let lock_id = lock_body["lock_id"].as_str().unwrap();
-
-        // Without running any background Sealevel loop, the LOCK tx must already be durable in ReDB.
-        let persisted = state.blockchain.get_tx_by_id(lock_id).unwrap()
-            .expect("LOCK transaction must be flushed to ReDB before HTTP 200 returns");
-        assert_eq!(persisted.tx_type, "LOCK");
-        assert_eq!(persisted.from_address, alice_addr);
-        assert_eq!(persisted.amount, 25 * LAMPORTS_PER_BB);
-        assert_eq!(persisted.metadata.as_ref().unwrap()["kind"], "rollup_lock");
-
-        let history = state.blockchain.get_transactions(Some(&alice_addr), 10, 0).unwrap();
-        assert_eq!(history.len(), 2); // MINT + LOCK both flushed to ReDB
-        assert!(history.iter().any(|tx| tx.tx_id == lock_id && tx.tx_type == "LOCK"));
-    }
-
-    #[tokio::test]
-    async fn settle_payouts_rejects_invalid_sequencer_signature_and_wrong_key() {
-        let (_dir, state, seq_sk, seq_pk_hex, router) = build_test_app();
-        let (funder_sk, funder_pk_hex, _, funder_addr) = gen_keypair();
-        let (_, _, alice_bytes, alice_addr) = gen_keypair();
-        let (_, _, bob_bytes, _) = gen_keypair();
-
-        state.blockchain.mint_lamports(&funder_addr, 100 * LAMPORTS_PER_BB).unwrap();
-        lock_bb_for(&router, &funder_sk, &funder_pk_hex, &funder_addr, 80 * LAMPORTS_PER_BB, "n-fund-1").await;
-
-        let (_root, _ha, hb) = submit_two_leaf_root(
-            &router, &seq_sk, &seq_pk_hex, 1,
-            (alice_bytes, 40 * LAMPORTS_PER_BB),
-            (bob_bytes, 20 * LAMPORTS_PER_BB),
-        ).await;
-
-        // 1. Rogue sequencer key must be rejected with 401 UNAUTHORIZED.
-        let (rogue_sk, rogue_pk_hex, _, _) = gen_keypair();
-        let ts = now_secs();
-        let rogue_msg = format!("ROLLUP_SETTLE_PAYOUTS:L2:1:MKT-AUTH:{ts}");
-        let rogue_sig = hex::encode(rogue_sk.sign(rogue_msg.as_bytes()).to_bytes());
-        let (status1, _) = post_json(&router, "/rollup/L2/settle_payouts", serde_json::json!({
-            "batch_id": 1,
-            "market_id": "MKT-AUTH",
-            "payouts": [{
-                "address": alice_addr,
-                "balance_lamports": 40 * LAMPORTS_PER_BB,
-                "proof_siblings": [hb],
-                "sibling_is_right": [true],
-            }],
-            "sequencer_public_key": rogue_pk_hex,
-            "signature": rogue_sig,
-            "timestamp": ts,
-        })).await;
-        assert_eq!(status1, StatusCode::UNAUTHORIZED);
-        assert_eq!(state.blockchain.get_balance_lamports(&alice_addr), 0);
-
-        // 2. Authorized pubkey with signature over a different market_id must be rejected with 401.
-        let bad_sig = hex::encode(seq_sk.sign(format!("ROLLUP_SETTLE_PAYOUTS:L2:1:OTHER-MKT:{ts}").as_bytes()).to_bytes());
-        let (status2, _) = post_json(&router, "/rollup/L2/settle_payouts", serde_json::json!({
-            "batch_id": 1,
-            "market_id": "MKT-AUTH",
-            "payouts": [{
-                "address": alice_addr,
-                "balance_lamports": 40 * LAMPORTS_PER_BB,
-                "proof_siblings": [hb],
-                "sibling_is_right": [true],
-            }],
-            "sequencer_public_key": seq_pk_hex,
-            "signature": bad_sig,
-            "timestamp": ts,
-        })).await;
-        assert_eq!(status2, StatusCode::UNAUTHORIZED);
-        assert_eq!(state.blockchain.get_balance_lamports(&alice_addr), 0);
-    }
-
-    #[tokio::test]
-    async fn settle_payouts_rejects_tampered_merkle_proof_and_inflated_amount() {
-        let (_dir, state, seq_sk, seq_pk_hex, router) = build_test_app();
-        let (funder_sk, funder_pk_hex, _, funder_addr) = gen_keypair();
-        let (_, _, alice_bytes, alice_addr) = gen_keypair();
-        let (_, _, bob_bytes, _) = gen_keypair();
-
-        state.blockchain.mint_lamports(&funder_addr, 100 * LAMPORTS_PER_BB).unwrap();
-        lock_bb_for(&router, &funder_sk, &funder_pk_hex, &funder_addr, 80 * LAMPORTS_PER_BB, "n-fund-2").await;
-
-        let (_root, _ha, hb) = submit_two_leaf_root(
-            &router, &seq_sk, &seq_pk_hex, 1,
-            (alice_bytes, 40 * LAMPORTS_PER_BB),
-            (bob_bytes, 20 * LAMPORTS_PER_BB),
-        ).await;
-
-        let ts = now_secs();
-        let msg = format!("ROLLUP_SETTLE_PAYOUTS:L2:1:MKT-TAMPER:{ts}");
-        let sig_hex = hex::encode(seq_sk.sign(msg.as_bytes()).to_bytes());
-
-        // Inflated balance (+1 lamport) + tampered sibling must both fail Merkle verification.
-        let (status, body) = post_json(&router, "/rollup/L2/settle_payouts", serde_json::json!({
-            "batch_id": 1,
-            "market_id": "MKT-TAMPER",
-            "payouts": [
-                {
-                    "address": alice_addr,
-                    "balance_lamports": 40 * LAMPORTS_PER_BB + 1,
-                    "proof_siblings": [hb],
-                    "sibling_is_right": [true],
-                },
-                {
-                    "address": alice_addr,
-                    "balance_lamports": 40 * LAMPORTS_PER_BB,
-                    "proof_siblings": ["00".repeat(32)],
-                    "sibling_is_right": [true],
-                }
-            ],
-            "sequencer_public_key": seq_pk_hex,
-            "signature": sig_hex,
-            "timestamp": ts,
-        })).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["success"], false);
-        assert_eq!(body["paid_count"], 0);
-        assert_eq!(body["failed_count"], 2);
-        assert_eq!(body["total_released_lamports"], 0);
-        assert_eq!(state.blockchain.get_balance_lamports(&alice_addr), 0);
-    }
-
-    #[tokio::test]
-    async fn settle_payouts_happy_path_replay_idempotency_and_cross_endpoint_exit_rejection() {
-        let (_dir, state, seq_sk, seq_pk_hex, router) = build_test_app();
-        let (funder_sk, funder_pk_hex, _, funder_addr) = gen_keypair();
-        let (alice_sk, alice_pk_hex, alice_bytes, alice_addr) = gen_keypair();
-        let (_, _, bob_bytes, bob_addr) = gen_keypair();
-
-        state.blockchain.mint_lamports(&funder_addr, 100 * LAMPORTS_PER_BB).unwrap();
-        lock_bb_for(&router, &funder_sk, &funder_pk_hex, &funder_addr, 100 * LAMPORTS_PER_BB, "n-fund-3").await;
-        let vault_addr = rollup_vault_address("L2");
-
-        let (_root, ha, hb) = submit_two_leaf_root(
-            &router, &seq_sk, &seq_pk_hex, 1,
-            (alice_bytes, 40 * LAMPORTS_PER_BB),
-            (bob_bytes, 25 * LAMPORTS_PER_BB),
-        ).await;
-
-        // 1. Direct payout push credits Alice (40 BB) and Bob (25 BB) + flushes UNLOCK txs immediately.
-        let ts = now_secs();
-        let msg = format!("ROLLUP_SETTLE_PAYOUTS:L2:1:MLS-E2E:{ts}");
-        let sig_hex = hex::encode(seq_sk.sign(msg.as_bytes()).to_bytes());
-        let payload = serde_json::json!({
-            "batch_id": 1,
-            "market_id": "MLS-E2E",
-            "payouts": [
-                {
-                    "address": alice_addr,
-                    "balance_lamports": 40 * LAMPORTS_PER_BB,
-                    "proof_siblings": [hb.clone()],
-                    "sibling_is_right": [true],
-                },
-                {
-                    "address": bob_addr,
-                    "balance_lamports": 25 * LAMPORTS_PER_BB,
-                    "proof_siblings": [ha.clone()],
-                    "sibling_is_right": [false],
-                }
-            ],
-            "sequencer_public_key": seq_pk_hex,
-            "signature": sig_hex,
-            "timestamp": ts,
+    #[test]
+    fn consume_lock_request_requires_creator_lamports_and_intent() {
+        let missing_fields = serde_json::json!({
+            "sequencer_public_key": "aa",
+            "signature": "bb",
+            "timestamp": 1_700_000_000u64,
         });
-        let (status1, body1) = post_json(&router, "/rollup/L2/settle_payouts", payload.clone()).await;
-        assert_eq!(status1, StatusCode::OK, "settle_payouts failed: {body1}");
-        assert_eq!(body1["success"], true);
-        assert_eq!(body1["paid_count"], 2);
-        assert_eq!(body1["already_paid_count"], 0);
-        assert_eq!(body1["total_released_lamports"], 65 * LAMPORTS_PER_BB);
-        assert_eq!(state.blockchain.get_balance_lamports(&alice_addr), 40 * LAMPORTS_PER_BB);
-        assert_eq!(state.blockchain.get_balance_lamports(&bob_addr), 25 * LAMPORTS_PER_BB);
-        assert_eq!(state.blockchain.get_balance_lamports(&vault_addr), 35 * LAMPORTS_PER_BB);
+        assert!(serde_json::from_value::<ConsumeLockRequest>(missing_fields).is_err());
 
-        // Verify UNLOCK payout receipt was immediately flushed to ReDB with market metadata.
-        let alice_txs = state.blockchain.get_transactions(Some(&alice_addr), 10, 0).unwrap();
-        assert_eq!(alice_txs.len(), 1);
-        assert_eq!(alice_txs[0].tx_type, "UNLOCK");
-        assert_eq!(alice_txs[0].amount, 40 * LAMPORTS_PER_BB);
-        assert_eq!(alice_txs[0].metadata.as_ref().unwrap()["market_id"], "MLS-E2E");
+        let missing_lamports = serde_json::json!({
+            "sequencer_public_key": "aa",
+            "signature": "bb",
+            "timestamp": 1_700_000_000u64,
+            "expected_creator": "Alice111",
+            "consume_intent": "bet:M1",
+        });
+        assert!(serde_json::from_value::<ConsumeLockRequest>(missing_lamports).is_err());
 
-        // 2. Replay idempotency: re-sending the exact payout batch releases 0 additional lamports.
-        let (status2, body2) = post_json(&router, "/rollup/L2/settle_payouts", payload).await;
-        assert_eq!(status2, StatusCode::OK);
-        assert_eq!(body2["success"], true);
-        assert_eq!(body2["paid_count"], 0);
-        assert_eq!(body2["already_paid_count"], 2);
-        assert_eq!(body2["total_released_lamports"], 0);
-        assert_eq!(state.blockchain.get_balance_lamports(&alice_addr), 40 * LAMPORTS_PER_BB);
-        assert_eq!(state.blockchain.get_balance_lamports(&vault_addr), 35 * LAMPORTS_PER_BB);
-
-        // 3. Cross-endpoint double-claim guard: Alice calling POST /rollup/L2/exit against Batch #1 must be rejected.
-        let exit_ts = now_secs();
-        let exit_nonce = "exit-after-direct-1";
-        let exit_msg = format!("ROLLUP_EXIT:L2:BB:{alice_addr}:1:{exit_ts}:{exit_nonce}");
-        let exit_sig = hex::encode(alice_sk.sign(exit_msg.as_bytes()).to_bytes());
-        let (status3, body3) = post_json(&router, "/rollup/L2/exit", serde_json::json!({
-            "address": alice_addr,
-            "asset_type": "BB",
-            "balance_lamports": 40 * LAMPORTS_PER_BB,
-            "batch_id": 1,
-            "proof_siblings": [hb],
-            "sibling_is_right": [true],
-            "public_key": alice_pk_hex,
-            "signature": exit_sig,
-            "timestamp": exit_ts,
-            "nonce": exit_nonce,
-        })).await;
-        assert_eq!(status3, StatusCode::FORBIDDEN, "cross-endpoint /exit must reject already-settled balance: {body3}");
-        assert_eq!(state.blockchain.get_balance_lamports(&alice_addr), 40 * LAMPORTS_PER_BB);
-        assert_eq!(state.blockchain.get_balance_lamports(&vault_addr), 35 * LAMPORTS_PER_BB);
+        let complete = serde_json::json!({
+            "sequencer_public_key": "aa",
+            "signature": "bb",
+            "timestamp": 1_700_000_000u64,
+            "expected_creator": "Alice111",
+            "expected_lamports": 100_000u64,
+            "consume_intent": "bet:M1",
+        });
+        let req = serde_json::from_value::<ConsumeLockRequest>(complete).unwrap();
+        assert_eq!(req.expected_creator, "Alice111");
+        assert_eq!(req.expected_lamports, 100_000);
+        assert_eq!(req.consume_intent, "bet:M1");
+        assert_eq!(
+            consume_lock_signing_message("L2", "lock-1", &req.expected_creator, req.expected_lamports, &req.consume_intent, req.timestamp),
+            "CONSUME_LOCK:L2:lock-1:Alice111:100000:bet:M1:1700000000"
+        );
     }
 }

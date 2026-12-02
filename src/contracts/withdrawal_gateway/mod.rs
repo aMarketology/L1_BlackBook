@@ -77,26 +77,14 @@ pub async fn withdraw_request_handler(
         .unwrap_or_default()
         .as_secs();
 
-    // ── Timestamp / replay protection ─────────────────────────────────────
-    if now.saturating_sub(req.timestamp) > 120 {
+    // ── Timestamp freshness (±60s window; strictly < 300s USED_NONCES TTL) ─
+    if now.abs_diff(req.timestamp) > 60 {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
-            "error": "Request timestamp too old (>120s)"
+            "error": "Request timestamp outside ±60s freshness window"
         })));
     }
-    let nonce_key = format!("withdraw:{}:{}", req.wallet_address, req.nonce);
-    // Atomic nonce check+insert via DashMap entry() — prevents TOCTOU race
-    match state.used_nonces.entry(nonce_key) {
-        dashmap::mapref::entry::Entry::Occupied(_) => {
-            return (StatusCode::CONFLICT, Json(serde_json::json!({
-                "error": "Nonce already used — possible replay attack"
-            })));
-        }
-        dashmap::mapref::entry::Entry::Vacant(v) => {
-            v.insert(now);
-        }
-    }
 
-    // ── Ed25519 signature verification ────────────────────────────────────
+    // ── Ed25519 signature verification (BEFORE consuming nonce) ───────────
     let message = format!(
         "WITHDRAW_REQUEST:{}:{}:{}:{}:{}",
         req.wallet_address, req.solana_destination,
@@ -138,6 +126,20 @@ pub async fn withdraw_request_handler(
             "error": "public_key does not match wallet_address",
             "derived": derived_address,
         })));
+    }
+
+    // ── Atomic nonce check+insert + ReDB persistence ──────────────────────
+    let nonce_key = format!("withdraw:{}:{}", req.wallet_address, req.nonce);
+    match state.used_nonces.entry(nonce_key.clone()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                "error": "Nonce already used — possible replay attack"
+            })));
+        }
+        dashmap::mapref::entry::Entry::Vacant(v) => {
+            v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
+        }
     }
 
     // ── Protocol reserve PDA (replaces legacy dealer address) ────────────

@@ -72,7 +72,7 @@ pub struct NodeConfig {
     #[arg(long, default_value_t = 50051)]
     pub grpc_port: u16,
 
-    /// HTTP port (wallet UI, REST endpoints)
+    /// HTTP port (wallet UI, REST endpoints; internal/sequencer/admin routes guarded by loopback-only ConnectInfo + proxy-header 404)
     #[arg(long, default_value_t = 8080)]
     pub http_port: u16,
 
@@ -85,6 +85,19 @@ pub struct NodeConfig {
     /// sharing the same database file.
     #[arg(long)]
     pub redb_path: Option<String>,
+
+    /// Offline maintenance: strip historical 0-tx block/slot bloat, verify 1:1
+    /// account/lock/root/tx invariants, back up `<db>.pre-compact.bak`, and
+    /// atomically replace `<db>` with a freshly compacted ReDB file.
+    /// BlackBookL1 MUST be stopped before running this command.
+    #[arg(long, visible_alias = "prune-empty-blocks", default_value_t = false)]
+    pub compact_db: bool,
+
+    /// Offline read-only audit: print exact per-table row counts, key/value
+    /// byte totals, B-tree page stats, and 0-tx vs >0-tx block breakdown.
+    /// BlackBookL1 MUST be stopped on Windows due to mandatory ReDB file lock.
+    #[arg(long, default_value_t = false)]
+    pub audit_db: bool,
 }
 
 // ============================================================================
@@ -97,6 +110,7 @@ use layer1::svm;
 use layer1::solana_rpc;
 use layer1::relay;
 use layer1::settlement;
+use layer1::treasury_gateway;
 use layer1::reader;
 use layer1::watcher;
 use layer1::protocol;
@@ -112,7 +126,7 @@ use storage::ConcurrentBlockchain;
 use runtime::{
     PoHConfig, SharedPoHService, create_poh_service_with_slot, run_poh_clock,
     TransactionPipeline, LeaderSchedule, GulfStreamService,
-    ParallelScheduler, PipelinePacket,
+    ParallelScheduler,
     TowerBFT,
 };
 use runtime::core::{
@@ -124,11 +138,119 @@ use poh_blockchain::{
     TurbineShredder, TurbinePropagator,
 };
 
+/// Resolve the HTTP / UDP bind host (defaults to loopback `127.0.0.1`, override via `L1_BIND_HOST`).
+fn resolve_bind_host_with(explicit: Option<&str>, fallback: Option<&str>) -> String {
+    for candidate in [explicit, fallback] {
+        if let Some(val) = candidate {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
 
-use runtime::tpu::TpuService;
+fn resolve_http_bind_host() -> String {
+    let base = std::env::var("L1_BIND_HOST").ok();
+    resolve_bind_host_with(base.as_deref(), None)
+}
 
-/// JSON request body for the HTTP `/sealevel/submit` endpoint.
-/// For the binary UDP equivalent, see `runtime::tpu::TpuPacket`.
+/// True when any reverse-proxy / tunnel forwarding header is present.
+fn has_proxy_headers(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("true-client-ip")
+}
+
+/// Strict single-port internal peer check:
+/// - Requires real TCP peer `ip.is_loopback()` (`127.0.0.1` / `::1`)
+/// - Rejects any request carrying proxy/tunnel headers with `404 Not Found`.
+fn is_allowed_internal_peer(ip: std::net::IpAddr, headers: &axum::http::HeaderMap) -> bool {
+    ip.is_loopback() && !has_proxy_headers(headers)
+}
+
+/// Supervising background task runner: catches panics via Tokio's JoinHandle,
+/// logs the panic with task name, applies bounded exponential backoff (1s..15s,
+/// resetting after 60s of healthy runtime), and restarts the loop cleanly.
+pub fn spawn_supervised<F, Fut>(name: &'static str, mut make_task: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut backoff_secs = 1u64;
+        loop {
+            let started = std::time::Instant::now();
+            match tokio::spawn(make_task()).await {
+                Ok(()) => break,
+                Err(join_err) => {
+                    if started.elapsed().as_secs() >= 60 {
+                        backoff_secs = 1;
+                    }
+                    tracing::error!(
+                        "[SUPERVISOR] Task '{}' terminated unexpectedly (panic={}): {} — restarting in {}s",
+                        name,
+                        join_err.is_panic(),
+                        join_err,
+                        backoff_secs
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(15);
+                }
+            }
+        }
+    });
+}
+
+/// Convert any uncaught HTTP handler panic into a clean `503 Service Unavailable`
+/// JSON response (`Retry-After: 1`) instead of dropping the connection or crashing.
+fn l1_panic_response(_err: Box<dyn std::any::Any + Send + 'static>) -> axum::response::Response {
+    tracing::error!("[HTTP-PANIC] Caught handler panic on L1 — returning 503 Service Unavailable");
+    let body = serde_json::json!({
+        "error": "Service temporarily unavailable",
+        "retry_after_secs": 1,
+    })
+    .to_string();
+    axum::response::Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::RETRY_AFTER, "1")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+}
+
+/// Middleware protecting sequencer-only and admin routes on `:8080`.
+/// Returns `404 Not Found` immediately if the TCP peer is not loopback or any
+/// reverse-proxy header (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`,
+/// `Forwarded`, `True-Client-IP`) is present.
+async fn require_internal_peer(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    if !is_allowed_internal_peer(peer.ip(), req.headers()) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(next.run(req).await)
+}
+
+fn resolve_grpc_bind_host() -> String {
+    let grpc = std::env::var("L1_GRPC_BIND_HOST").ok();
+    let base = std::env::var("L1_BIND_HOST").ok();
+    resolve_bind_host_with(grpc.as_deref(), base.as_deref())
+}
+
+fn resolve_rpc_bind_host() -> String {
+    let rpc = std::env::var("L1_RPC_BIND_HOST").ok();
+    let base = std::env::var("L1_BIND_HOST").ok();
+    resolve_bind_host_with(rpc.as_deref(), base.as_deref())
+}
+
+/// Legacy JSON request body for the retired HTTP `/sealevel/submit` endpoint.
+#[allow(dead_code)]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct GulfStreamSubmitRequest {
     pub from: String,
@@ -324,9 +446,8 @@ pub struct AppState {
 
     // ===== Layer 5: Rollup Liquidity Bridge =====
     /// Hot cache of all $BB lock records — lock_id → RollupLockRecord.
-    /// Durable copy is in ReDB (ROLLUP_LIQUIDITY_LOCKS table).
-    /// The L5 sequencer polls GET /rollup/locks/:creator to read new entries.
-    pub rollup_lock_records: Arc<dashmap::DashMap<String, storage::RollupLockRecord>>,
+    /// Durable copy is in ReDB (ROLLUP_LIQUIDITY_LOCKS table, keyed by `(rollup_id, lock_id)`).
+    pub rollup_lock_records: Arc<dashmap::DashMap<(String, String), storage::RollupLockRecord>>,
 
     // ===== Backup State =====
     pub backup_last_at: Arc<AtomicU64>,
@@ -343,6 +464,12 @@ pub struct AppState {
     /// forwarded to the Writer so local and Hetzner state stay identical.
     /// `None` when running as a Writer node.
     pub writer_http_url: Option<String>,
+
+    // ===== Dual-Rail Treasury Gateway (`bb-treasury-gateway`) =====
+    /// Ed25519 (Solana) & secp256k1 (EVM) Burn-Proof signers + token allowlist.
+    pub treasury_signers: Arc<treasury_gateway::TreasurySigners>,
+    /// Live broadcast feed of newly committed `PendingBurn`s for `SubscribeBurns`.
+    pub burn_event_tx: tokio::sync::broadcast::Sender<treasury_gateway::proto::PendingBurn>,
 }
 
 // ============================================================================
@@ -765,45 +892,65 @@ async fn signed_transfer_handler(
         return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": msg })));
     }
 
-    // ── BALANCE PRE-CHECK (fast reject before queuing) ─────────────────────
+    // ── SYNCHRONOUS ACID REDB TRANSFER + POH RECEIPT ANCHORING ───────────
     let from = req.wallet_address.clone();
-    let balance = state.blockchain.get_balance(&from);
-    if balance < payload.amount {
+    if !payload.amount.is_finite() || payload.amount <= 0.0 {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
-            "error": format!("Insufficient balance: {} < {}", balance, payload.amount)
+            "error": "Transfer amount must be positive and finite"
+        })));
+    }
+    let amount_lamports = (payload.amount * crate::svm::LAMPORTS_PER_BB as f64).round() as u64;
+    if amount_lamports == 0 {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": "Transfer amount rounds to 0 lamports"
         })));
     }
 
-    // ── SUBMIT TO GULF STREAM → SEALEVEL PIPELINE ─────────────────────────
-    // All transfers must go through the parallel execution engine.
-    // Direct blockchain.transfer() is intentionally not used here.
-    use runtime::core::{Transaction as RuntimeTx, TransactionType};
-    // Convert BB float → lamports for internal representation
-    let amount_lamports = (payload.amount * crate::svm::LAMPORTS_PER_BB as f64).round() as u64;
-    let mut tx = RuntimeTx::new(from.clone(), payload.to.clone(), amount_lamports, TransactionType::Transfer);
-    let tx_id = tx.id.clone();
-    // Carry the Ed25519 signature as the nonce priority field for ordering
-    tx.nonce = req.timestamp;
+    let tx_id = uuid::Uuid::new_v4().to_string();
+    let (new_from_lamports, new_to_lamports) = match state.blockchain.atomic_transfer_bb(
+        &from,
+        &payload.to,
+        amount_lamports,
+        &tx_id,
+    ) {
+        Ok(balances) => balances,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e })));
+        }
+    };
 
-    if let Err(e) = state.gulf_stream.submit(tx.clone()) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": format!("Gulf Stream: {}", e) })));
-    }
+    // Anchor pre-committed transfer receipt in PoH block + SubscribeBalances stream
+    let proto_tx = protocol::Transaction {
+        hash: tx_id.clone(),
+        from: from.clone(),
+        timestamp: now,
+        data: protocol::TxData::TransferBb {
+            to: payload.to.clone(),
+            amount: amount_lamports,
+        },
+        signature: req.signature.clone(),
+        signer_pubkey: req.public_key.clone(),
+    };
+    state.block_producer.record_executed_transaction(proto_tx);
+    state.finality_tracker.record_inclusion(&tx_id, state.current_slot.load(Ordering::Relaxed));
 
-    // Stamp tx_id into PoH BEFORE execution — correct ordering invariant.
-    state.poh.write().queue_transaction(tx_id.clone());
-
-    let packet = PipelinePacket::new(tx_id.clone(), from.clone(), payload.to.clone(), amount_lamports);
-    let _ = state.pipeline.submit(packet).await;
-
-    info!("💸 Transfer queued → Sealevel: {} → {} : {} BB (tx: {})", from, payload.to, payload.amount, &tx_id[..8]);
+    info!(
+        "💸 Atomic transfer committed: {} → {} : {:.5} BB (tx: {})",
+        from,
+        payload.to,
+        amount_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64,
+        &tx_id[..8.min(tx_id.len())]
+    );
 
     (StatusCode::OK, Json(serde_json::json!({
         "success": true,
         "tx_id": tx_id,
-        "status": "pending",
+        "status": "confirmed",
         "from": from,
         "to": payload.to,
-        "amount": payload.amount,
+        "amount": amount_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64,
+        "from_balance": new_from_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64,
+        "to_balance": new_to_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64,
     })))
 }
 
@@ -991,144 +1138,16 @@ async fn turbine_status_handler(
 // SEALEVEL PARALLEL EXECUTION
 // ============================================================================
 
-/// POST /sealevel/submit — Submit to Gulf Stream for parallel execution
+/// POST /sealevel/submit — Retired dual async execution path.
 ///
-/// Requires a valid Ed25519 signature over:
-///   `[chain_id] || payload_json || '\n' || timestamp || '\n' || nonce`
-/// where payload_json = `{"to":"<addr>","amount":<f64>}`
-///
-/// This uses the same signature scheme as /transfer/simple, ensuring
-/// that every transaction entering the Sealevel pipeline is authenticated.
-async fn gulf_stream_submit_handler(
-    State(state): State<AppState>,
-    Json(req): Json<GulfStreamSubmitRequest>,
-) -> impl IntoResponse {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    use runtime::core::{Transaction as RuntimeTx, TransactionType};
-
-    if req.from.is_empty() || req.to.is_empty() || req.amount <= 0.0 {
-        return Json(serde_json::json!({ "error": "Invalid parameters" }));
-    }
-
-    // ── ED25519 SIGNATURE VERIFICATION ─────────────────────────────────────
-    // Reconstruct the canonical message
-    let payload_json = if let Some(ref t) = req.tx_type {
-        format!(r#"{{"to":"{}","amount":{},"tx_type":"{}"}}"#, req.to, req.amount, t)
-    } else {
-        format!(r#"{{"to":"{}","amount":{}}}"#, req.to, req.amount)
-    };
-    let mut message = vec![req.chain_id];
-    message.extend_from_slice(payload_json.as_bytes());
-    message.extend_from_slice(b"\n");
-    message.extend_from_slice(req.timestamp.to_string().as_bytes());
-    message.extend_from_slice(b"\n");
-    message.extend_from_slice(req.nonce.as_bytes());
-
-    let pubkey_bytes = match hex::decode(&req.public_key) {
-        Ok(b) if b.len() == 32 => b,
-        _ => return Json(serde_json::json!({ "error": "Invalid public key (must be 32 bytes hex)" })),
-    };
-    let sig_bytes = match hex::decode(&req.signature) {
-        Ok(b) if b.len() == 64 => b,
-        _ => return Json(serde_json::json!({ "error": "Invalid signature (must be 64 bytes hex)" })),
-    };
-
-    let pubkey_arr = match pubkey_bytes.as_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => return Json(serde_json::json!({ "error": "Invalid pubkey length" })),
-    };
-    let verifying_key = match VerifyingKey::from_bytes(pubkey_arr) {
-        Ok(k) => k,
-        Err(_) => return Json(serde_json::json!({ "error": "Bad public key" })),
-    };
-    let sig_arr = match sig_bytes.as_slice().try_into() {
-        Ok(arr) => arr,
-        Err(_) => return Json(serde_json::json!({ "error": "Invalid signature length" })),
-    };
-    let signature = Signature::from_bytes(sig_arr);
-
-    if verifying_key.verify(&message, &signature).is_err() {
-        return Json(serde_json::json!({ "error": "Signature verification failed" }));
-    }
-
-    // Verify public key matches the claimed sender address
-    let derived_address = bs58::encode(verifying_key.to_bytes()).into_string();
-    if derived_address != req.from {
-        return Json(serde_json::json!({
-            "error": "Public key does not match sender address",
-            "derived": derived_address,
-            "claimed": req.from
-        }));
-    }
-
-    // ── REPLAY PROTECTION ──────────────────────────────────────────────────
-    let nonce_key = format!("sealevel:{}:{}", req.from, req.nonce);
-
-    // Check timestamp freshness
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    if now.saturating_sub(req.timestamp) > 60 {
-        return Json(serde_json::json!({
-            "error": "Transaction too old (>60s)",
-            "server_time": now,
-            "tx_time": req.timestamp
-        }));
-    }
-
-    // Atomic nonce check+insert via DashMap entry() — prevents TOCTOU race
-    match state.used_nonces.entry(nonce_key) {
-        dashmap::mapref::entry::Entry::Occupied(_) => {
-            return Json(serde_json::json!({
-                "error": "Nonce already used — possible replay attack",
-                "nonce": req.nonce
-            }));
-        }
-        dashmap::mapref::entry::Entry::Vacant(v) => {
-            v.insert(now);
-        }
-    }
-
-    // ── BALANCE CHECK & SUBMIT ─────────────────────────────────────────────
-    let balance = state.blockchain.get_balance(&req.from);
-    if balance < req.amount {
-        return Json(serde_json::json!({
-            "error": format!("Insufficient balance: {} < {}", balance, req.amount)
-        }));
-    }
-
-    let tx_type_enum = match req.tx_type.as_deref() {
-        Some("SwapUsdcForBb") => TransactionType::SwapUsdcForBb,
-        Some("SwapBbForUsdc") => TransactionType::SwapBbForUsdc,
-        _ => TransactionType::Transfer,
-    };
-    // Convert API float → raw integer units based on transaction type:
-    // SwapUsdcForBb: req.amount is wUSDT → microUSDT
-    // Transfer / SwapBbForUsdc: req.amount is BB → lamports
-    let amount_raw: u64 = match &tx_type_enum {
-        TransactionType::SwapUsdcForBb => (req.amount * crate::svm::USDC_UNIT as f64).round() as u64,
-        _ => (req.amount * crate::svm::LAMPORTS_PER_BB as f64).round() as u64,
-    };
-    let mut tx = RuntimeTx::new(req.from.clone(), req.to.clone(), amount_raw, tx_type_enum);
-    let tx_id = tx.id.clone();
-    if let Some(p) = req.priority { tx.nonce = p; }
-
-    if let Err(e) = state.gulf_stream.submit(tx.clone()) {
-        return Json(serde_json::json!({ "error": format!("Gulf Stream: {}", e) }));
-    }
-
-    // Stamp tx_id into PoH BEFORE execution — correct ordering invariant.
-    state.poh.write().queue_transaction(tx_id.clone());
-
-    let packet = PipelinePacket::new(tx_id.clone(), req.from, req.to, amount_raw);
-    let _ = state.pipeline.submit(packet).await;
-
-    Json(serde_json::json!({
-        "success": true,
-        "tx_id": tx_id,
-        "status": "pending"
-    }))
+/// Immediately returns `410 Gone` without touching Gulf Stream or Sealevel queues.
+async fn gulf_stream_submit_handler() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::GONE,
+        Json(serde_json::json!({
+            "error": "Deprecated: use synchronous signed ACID endpoints"
+        })),
+    )
 }
 
 // ============================================================================
@@ -1230,14 +1249,15 @@ fn verify_dealer_auth(
         ));
     }
 
-    // Replay protection via atomic nonce insert.
+    // Replay protection via atomic nonce insert + ReDB persistence.
     let nonce_key = format!("{action}:{body}:{nonce}");
-    match state.used_nonces.entry(nonce_key) {
+    match state.used_nonces.entry(nonce_key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(_) => {
             Err(err(StatusCode::CONFLICT, "Nonce already used — possible replay"))
         }
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
             Ok(())
         }
     }
@@ -1720,8 +1740,15 @@ async fn backup_database_handler(State(state): State<AppState>) -> impl IntoResp
     // Determine path based on REDB_PATH or default
     let db_path = std::env::var("REDB_PATH").unwrap_or_else(|_| "blockchain_data/blockchain.redb".to_string());
     let dest_path = format!("{}.bak", db_path);
-    
-    match state.blockchain.backup_database(&dest_path) {
+    let bc = state.blockchain.clone();
+    let dest_for_task = dest_path.clone();
+
+    let backup_res = tokio::task::spawn_blocking(move || bc.backup_database(&dest_for_task))
+        .await
+        .map_err(|e| format!("Backup task join error: {e}"))
+        .and_then(|r| r);
+
+    match backup_res {
         Ok(size) => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2561,6 +2588,205 @@ fn format_address_with_username(addr: &str, username: Option<&str>) -> String {
 // SUPPLY AUDIT — Invariant: total_bb == total_wUSDT * 10 ($0.10/BB, 10 BB per wUSDT)
 // ============================================================================
 
+// ============================================================================
+// DUAL-RAIL TREASURY GATEWAY HTTP HANDLERS (`/treasury/*`)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct TreasuryBurnHttpRequest {
+    /// BlackBook L1 wallet burning `$BB` (base58 Ed25519 pubkey).
+    wallet_address: String,
+    /// Exact integer `$BB` lamports to burn (`1 BB = 100_000`; `payout_micro_usd == bb_lamports`).
+    bb_lamports: u64,
+    /// Target payout chain: `"solana"`, `"base"`, `"hyperevm"`, `"ethereum"`, or `"bsc"`.
+    destination_chain: String,
+    /// Target payout stablecoin symbol: `"USDC"`, `"USDT"`, or `"USDH"`.
+    destination_asset: String,
+    /// Target recipient address on the destination chain (Solana base58 or EVM `0x...`).
+    destination_address: String,
+    /// Optional Devnet SPL mint / ERC-20 address override.
+    #[serde(default)]
+    destination_token_mint: Option<String>,
+    /// Ed25519 public key (64 hex chars) matching `wallet_address`.
+    public_key: String,
+    /// Ed25519 signature (128 hex chars) over:
+    /// `"TREASURY_BURN:{wallet_address}:{destination_chain_lower}:{destination_asset_upper}:{destination_address}:{bb_lamports}:{timestamp}:{nonce}"`
+    signature: String,
+    timestamp: u64,
+    nonce: String,
+}
+
+/// POST /treasury/burn — User-signed `$BB` burn producing a signed Ed25519 (Solana)
+/// or secp256k1 (EVM) Burn Proof for `bb-treasury-gateway`.
+async fn treasury_burn_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TreasuryBurnHttpRequest>,
+) -> impl IntoResponse {
+    if req.bb_lamports == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "bb_lamports must be > 0" })),
+        );
+    }
+    if !is_valid_bb_address(&req.wallet_address) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid wallet_address (expected base58 Ed25519 pubkey)" })),
+        );
+    }
+
+    let Some(chain) = treasury_gateway::parse_destination_chain(&req.destination_chain) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported destination_chain '{}'", req.destination_chain)
+            })),
+        );
+    };
+
+    let chain_label = treasury_gateway::chain_canonical_label(chain);
+    let asset_upper = req.destination_asset.trim().to_ascii_uppercase();
+    let dest_trimmed = req.destination_address.trim();
+    if dest_trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "destination_address is required" })),
+        );
+    }
+
+    // Verify user Ed25519 signature + address binding + ±60s freshness + durable nonce
+    let signed_body = format!(
+        "{}:{}:{}:{}",
+        chain_label, asset_upper, dest_trimmed, req.bb_lamports
+    );
+    if let Err(auth_err) = auth::verify_signed_action(
+        &state,
+        "TREASURY_BURN",
+        &req.wallet_address,
+        &req.public_key,
+        &req.signature,
+        req.timestamp,
+        &req.nonce,
+        &signed_body,
+    ) {
+        return auth_err;
+    }
+
+    if let Err(msg) = state.throttler.check_transaction(&req.wallet_address, 0.0) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": msg })),
+        );
+    }
+
+    let bc = state.blockchain.clone();
+    let signers = state.treasury_signers.clone();
+    let slot = state.current_slot.clone();
+    let bp = state.block_producer.clone();
+    let bal_tx = state.balance_event_tx.clone();
+    let burn_tx = state.burn_event_tx.clone();
+    let wallet = req.wallet_address.clone();
+    let bb_lamports = req.bb_lamports;
+    let dest_addr = dest_trimmed.to_string();
+    let token_override = req.destination_token_mint.clone();
+    let nonce = req.nonce.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        treasury_gateway::execute_treasury_burn(
+            &bc,
+            &signers,
+            &slot,
+            Some(&bp),
+            Some(&bal_tx),
+            Some(&burn_tx),
+            &wallet,
+            bb_lamports,
+            chain,
+            &asset_upper,
+            &dest_addr,
+            token_override.as_deref(),
+            &nonce,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok((committed, new_balance_lamports))) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "burn_id": committed.burn_id,
+                "l1_tx_id": committed.l1_tx_id,
+                "l1_slot": committed.l1_slot,
+                "burner_l1_address": committed.burner_l1_address,
+                "burned_bb_lamports": committed.burned_bb_lamports,
+                "burned_bb": treasury_gateway::format_bb_lamports_exact(committed.burned_bb_lamports),
+                "payout_micro_usd": committed.payout_micro_usd,
+                "destination_chain": chain_label,
+                "destination_asset": committed.destination_asset,
+                "destination_address": committed.destination_address,
+                "new_balance_lamports": new_balance_lamports,
+                "proof": {
+                    "scheme": committed.proof_scheme,
+                    "payload_hash_hex": committed.payload_hash_hex,
+                    "canonical_payload_hex": committed.canonical_payload_hex,
+                    "signer_pubkey_hex": committed.signer_pubkey_hex,
+                    "signature_hex": committed.signature_hex,
+                }
+            })),
+        ),
+        Ok(Err(e)) => {
+            let status = if e.contains("Insufficient funds") || e.contains("Invalid") || e.contains("Unsupported") {
+                StatusCode::BAD_REQUEST
+            } else if e.contains("not configured") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(serde_json::json!({ "error": e })))
+        }
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Burn task join error: {join_err}") })),
+        ),
+    }
+}
+
+/// GET /treasury/burn/:burn_id — Inspect burn + external settlement status.
+async fn treasury_burn_status_handler(
+    State(state): State<AppState>,
+    Path(burn_id): Path<String>,
+) -> impl IntoResponse {
+    let bc = state.blockchain.clone();
+    let id = burn_id.trim().to_ascii_lowercase();
+    match tokio::task::spawn_blocking(move || bc.get_treasury_burn(&id)).await {
+        Ok(Ok(Some(rec))) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "burn": rec }))),
+        Ok(Ok(None)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "burn_id not found" })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Join error: {e}") })),
+        ),
+    }
+}
+
+/// GET /treasury/config — Public read-only Burn-Proof signer public keys.
+async fn treasury_config_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "svm_signer_pubkey_hex": state.treasury_signers.svm_pubkey_hex(),
+        "evm_signer_address": state.treasury_signers.evm_address_hex(),
+        "solana_usdc_mint": state.treasury_signers.solana_usdc_mint,
+        "solana_usdt_mint": state.treasury_signers.solana_usdt_mint,
+    }))
+}
+
 /// GET /supply/audit
 ///
 /// Reports total $BB supply, wUSDT supply, Protocol-Owned Liquidity (POL) swap
@@ -2883,6 +3109,11 @@ async fn reader_proxy_middleware(
     }
 }
 
+/// Single HTTP router (`127.0.0.1:8080`).
+/// Public reads & user-signed routes are served directly; all sequencer-only
+/// rollup mutations (`/consume`, `/submit_root`, `/settle_payouts`) and admin
+/// routes are wrapped in `require_internal_peer` (`ConnectInfo::is_loopback()`
+/// + immediate `404` if any proxy header is present).
 fn build_router(state: AppState) -> Router {
 
     // CORS: allow a hardcoded set of production + dev origins, plus any
@@ -2926,8 +3157,7 @@ fn build_router(state: AppState) -> Router {
         .allow_methods(Any)
         .allow_headers(Any);
 
-    #[allow(unused_mut)]
-    let mut router = Router::new()
+    let router = Router::new()
         // Public
         .route("/health", get(health_handler))
         .route("/live", get(live_handler))
@@ -2942,12 +3172,7 @@ fn build_router(state: AppState) -> Router {
         .route("/tx/:tx_id", get(transaction_details_handler))
         .route("/address/:address/transactions", get(address_transactions_handler))
         .route("/ledger", get(ledger_handler))
-        // NOTE: $MAXX, $DECAY, and $oz tokens have been removed from L1.
-        // These creator/governance tokens now live on the L5 token-launch layer.
-        // L1 only supports the native $BB token (10¢-pegged stablecoin) +
-        // wUSDT (peg backing) + escrow for L2 prediction-market settlement.
-        // Transfers (Submission)
-        .route("/transfer/simple", post(signed_transfer_handler))
+        // Transfers (User-Signed; `/transfer/simple` is internal-peer gated below)
         .route("/transfer", post(signed_transfer_handler))
         // PoH & Consensus
         .route("/poh/status", get(poh_status_handler))
@@ -2963,7 +3188,7 @@ fn build_router(state: AppState) -> Router {
         .route("/consensus/tower", get(tower_bft_handler))
         // Turbine
         .route("/turbine/status", get(turbine_status_handler))
-        // Sealevel
+        // Sealevel (retired 410 Gone)
         .route("/sealevel/submit", post(gulf_stream_submit_handler))
         // Faucet (public, rate-limited, Ed25519 verified)
         .route("/faucet", post(faucet_handler))
@@ -2978,11 +3203,15 @@ fn build_router(state: AppState) -> Router {
         .route("/withdraw/request", post(contracts::withdrawal_gateway::withdraw_request_handler))
         .route("/withdraw/status/:id", get(contracts::withdrawal_gateway::withdraw_status_handler))
         .route("/withdraw/since/:seq", get(withdraw_since_handler))
+        // Dual-Rail Treasury Gateway (`bb-treasury-gateway` burn + status + signer pubkeys)
+        .route("/treasury/burn", post(treasury_burn_handler))
+        .route("/treasury/burn/:burn_id", get(treasury_burn_status_handler))
+        .route("/treasury/config", get(treasury_config_handler))
         // Swap
         .route("/swap/bb-to-usdc", post(contracts::token_swap::swap_bb_for_usdc_handler))
         .route("/swap/usdc-to-bb", post(contracts::token_swap::swap_usdc_for_bb_handler))
         .route("/swap/pool/balances", get(swap_pool_balances_handler))
-        // USDC SPL Token (Public read, private write)
+        // USDC SPL Token (Public read, user-signed transfer)
         .route("/usdc/balance/:address", get(usdc_balance_handler))
         .route("/usdc/supply", get(usdc_supply_handler))
         .route("/usdc/accounts/:address", get(usdc_accounts_handler))
@@ -3000,29 +3229,35 @@ fn build_router(state: AppState) -> Router {
         .route("/nft/:collection_id/:token_id", get(contracts::nft_bridge::get_nft_handler))
         .route("/nft/:collection_id/:token_id/owner", get(contracts::nft_bridge::get_nft_owner_handler))
         .route("/nft/transfer", post(contracts::nft_bridge::transfer_nft_handler))
-        // Oracle
+        // Oracle (public reads + signed dispute/vote)
         .route("/oracle/nodes", get(contracts::oracle::list_oracle_nodes_handler))
         .route("/oracle/event/:market_id", get(contracts::oracle::oracle_event_handler))
         .route("/oracle/submit-pending-root", post(contracts::oracle::submit_pending_root_handler))
         .route("/oracle/dispute", post(contracts::oracle::oracle_dispute_handler))
         .route("/oracle/vote", post(contracts::oracle::oracle_vote_handler))
-        // Universal Rollup Vault endpoints (L2/L3/L5 atomic lock, consume, submit_root, exit)
+        // Universal Rollup Vault — PUBLIC user-signed & read-only endpoints.
         .route("/rollup/:rollup_id/lock_bb", post(contracts::rollup::lock_bb_handler))
         .route("/rollup/:rollup_id/locks/:lock_id", get(contracts::rollup::get_lock_by_id_handler))
         .route("/rollup/:rollup_id/locks/creator/:creator_address", get(contracts::rollup::get_locks_by_creator_handler))
-        .route("/rollup/:rollup_id/locks/:lock_id/consume", post(contracts::rollup::consume_lock_handler))
         .route("/rollup/:rollup_id/roots/:batch_id", get(contracts::rollup::get_root_handler))
         .route("/rollup/:rollup_id/exited/:address", get(contracts::rollup::get_exit_watermark_handler))
-        .route("/rollup/:rollup_id/submit_root", post(contracts::rollup::submit_root_handler))
         .route("/rollup/:rollup_id/exit", post(contracts::rollup::exit_handler))
-        .route("/rollup/:rollup_id/settle_payouts", post(contracts::rollup::settle_payouts_handler))
         // DA read-only inspection endpoints
         .route("/da/:market_id", get(contracts::da::get_da_market_handler))
         .route("/da/:rollup_id/pool", get(contracts::da::get_da_pool_handler));
 
+    // Sequencer-only, dealer-transfer & admin routes on `:8080` — strictly gated by
+    // `require_internal_peer` (`ConnectInfo::is_loopback()` + 404 on any proxy header).
+    #[allow(unused_mut)]
+    let mut internal_routes = Router::new()
+        .route("/transfer/simple", post(signed_transfer_handler))
+        .route("/rollup/:rollup_id/locks/:lock_id/consume", post(contracts::rollup::consume_lock_handler))
+        .route("/rollup/:rollup_id/submit_root", post(contracts::rollup::submit_root_handler))
+        .route("/rollup/:rollup_id/settle_payouts", post(contracts::rollup::settle_payouts_handler));
+
     #[cfg(feature = "unsafe_admin")]
     {
-        router = router
+        internal_routes = internal_routes
             // Admin (Dealer)
             .route("/admin/accounts", get(admin_accounts_handler))
             .route("/admin/security/stats", get(security_stats_handler))
@@ -3039,13 +3274,18 @@ fn build_router(state: AppState) -> Router {
             .route("/admin/withdraw/release", post(contracts::withdrawal_gateway::withdraw_release_handler));
     }
 
+    let internal_routes = internal_routes
+        .route_layer(axum::middleware::from_fn(require_internal_peer));
+
     router
+        .merge(internal_routes)
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             reader_proxy_middleware,
         ))
         .with_state(state)
         .layer(DefaultBodyLimit::max(1_048_576)) // 1 MB — prevents JSON DoS
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(l1_panic_response))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
 }
@@ -3055,22 +3295,38 @@ fn build_router(state: AppState) -> Router {
 // ============================================================================
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        signal::ctrl_c().await.expect("Failed to install Ctrl+C handler");
-    };
     #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install signal handler")
-            .recv()
-            .await;
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+    {
+        let ctrl_c = async {
+            signal::ctrl_c().await.expect("Failed to install Ctrl+C handler");
+        };
+        let terminate = async {
+            signal::unix::signal(signal::unix::SignalKind::terminate())
+                .expect("Failed to install signal handler")
+                .recv()
+                .await;
+        };
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut sig_c = signal::windows::ctrl_c().expect("Failed to install Windows ctrl_c handler");
+        let mut sig_break = signal::windows::ctrl_break().expect("Failed to install Windows ctrl_break handler");
+        let mut sig_close = signal::windows::ctrl_close().expect("Failed to install Windows ctrl_close handler");
+        let mut sig_shutdown = signal::windows::ctrl_shutdown().expect("Failed to install Windows ctrl_shutdown handler");
+        tokio::select! {
+            _ = sig_c.recv() => {},
+            _ = sig_break.recv() => {},
+            _ = sig_close.recv() => {},
+            _ = sig_shutdown.recv() => {},
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        signal::ctrl_c().await.expect("Failed to install Ctrl+C handler");
     }
     warn!("🛑 Shutdown signal received");
 }
@@ -3108,11 +3364,52 @@ async fn main() {
             .init();
     }
 
+    // 1b. Offline CLI maintenance modes (`--audit-db` / `--compact-db` / `--prune-empty-blocks`)
+    if config.audit_db || config.compact_db {
+        let redb_path = config
+            .redb_path
+            .clone()
+            .or_else(|| std::env::var("REDB_PATH").ok())
+            .unwrap_or_else(|| REDB_DATA_PATH_DEFAULT.to_string());
+
+        if config.audit_db {
+            match ConcurrentBlockchain::audit_database_offline(&redb_path) {
+                Ok(report) => {
+                    println!("{report}");
+                    if !config.compact_db {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    error!("❌ ReDB audit failed: {}", e);
+                    eprintln!("❌ ReDB audit failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if config.compact_db {
+            match ConcurrentBlockchain::compact_database_offline(&redb_path) {
+                Ok(report) => {
+                    println!("{}", report.summary_text);
+                    return;
+                }
+                Err(e) => {
+                    error!("❌ ReDB compaction failed: {}", e);
+                    eprintln!("❌ ReDB compaction failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     let (block_tx, _) = tokio::sync::broadcast::channel(256);
     // Balance update feed for L2 SubscribeBalances stream. Capacity 4096 so that
     // a briefly-lagging L2 does not lose events during a high-throughput burst.
     // Lagged subscribers receive a RecvError::Lagged and should call GetBalance.
     let (balance_event_tx, _) = tokio::sync::broadcast::channel::<settlement::BalanceUpdateEvent>(4096);
+    let (burn_event_tx, _) = tokio::sync::broadcast::channel::<treasury_gateway::proto::PendingBurn>(1024);
+    let treasury_signers = Arc::new(treasury_gateway::TreasurySigners::from_env());
 
     let mode_label = match config.mode {
         NodeMode::Writer => "WRITER (Block Producer)",
@@ -3273,14 +3570,9 @@ async fn main() {
         _ => { info!("ℹ️  DEALER_PRIVATE_KEY not set — dealer swap/withdrawal disabled"); String::new() }
     };
 
-    // 3a. Startup Recovery — resume from persisted state
-    let (recovered_slot, _recovered_hash) = match blockchain.latest_block_slot() {
-        Ok(Some(slot)) => {
-            let hash = blockchain.load_block(slot)
-                .ok()
-                .flatten()
-                .map(|b| b.hash.clone())
-                .unwrap_or_default();
+    // 3a. Startup Recovery — resume from persisted chain tip (or latest non-empty block)
+    let (recovered_slot, recovered_hash) = match blockchain.recover_chain_tip() {
+        Ok(Some((slot, hash))) => {
             info!("🔄 Resumed from slot {}, block hash: {}…", slot, &hash[..hash.len().min(16)]);
             (slot + 1, hash) // start at next slot
         }
@@ -3331,7 +3623,9 @@ async fn main() {
     // 4b. Restore block hash chain from persisted state (Phase 7.2)
     if recovered_slot > 0 {
         let prev_slot = recovered_slot - 1;
-        if let Ok(Some(last_block)) = blockchain.load_block(prev_slot) {
+        if !recovered_hash.is_empty() {
+            block_producer.restore_chain_state(prev_slot, recovered_hash);
+        } else if let Ok(Some(last_block)) = blockchain.load_block(prev_slot) {
             block_producer.restore_chain_state(prev_slot, last_block.hash.clone());
         } else {
             warn!("⚠️  Could not load block {} for chain restoration — starting fresh hash chain", prev_slot);
@@ -3417,10 +3711,11 @@ async fn main() {
             block_tx.clone(),
         );
 
-        // Spawn gRPC relay server
+        // Spawn gRPC relay server (loopback 127.0.0.1 by default; override via L1_GRPC_BIND_HOST / L1_BIND_HOST)
         let grpc_port = config.grpc_port;
+        let grpc_bind_host = resolve_grpc_bind_host();
         tokio::spawn(async move {
-            let addr: std::net::SocketAddr = match format!("0.0.0.0:{}", grpc_port).parse() {
+            let addr: std::net::SocketAddr = match format!("{}:{}", grpc_bind_host, grpc_port).parse() {
                 Ok(a) => a,
                 Err(e) => { error!("Invalid gRPC relay address: {}", e); return; }
             };
@@ -3434,12 +3729,13 @@ async fn main() {
             }
         });
 
-        // Spawn Settlement gRPC server (L2↔L1 bridge RPCs)
+        // Spawn Settlement gRPC server (L2↔L1 bridge RPCs; loopback 127.0.0.1 by default)
         {
             let settlement_port: u16 = std::env::var("SETTLEMENT_GRPC_PORT")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(config.grpc_port + 1); // default: 50052 (relay + 1)
+            let settlement_bind_host = resolve_grpc_bind_host();
             let settlement_svc = settlement::BlackBookSettlementService::new(
                 blockchain.clone(),
                 current_slot.clone(),
@@ -3447,7 +3743,7 @@ async fn main() {
                 balance_event_tx.clone(),
             );
             tokio::spawn(async move {
-                let addr: std::net::SocketAddr = match format!("0.0.0.0:{}", settlement_port).parse() {
+                let addr: std::net::SocketAddr = match format!("{}:{}", settlement_bind_host, settlement_port).parse() {
                     Ok(a) => a,
                     Err(e) => { error!("Invalid settlement gRPC address: {}", e); return; }
                 };
@@ -3458,6 +3754,41 @@ async fn main() {
                     .await
                 {
                     error!("❌ Settlement gRPC server error: {}", e);
+                }
+            });
+        }
+
+        // Spawn Dual-Rail Treasury Gateway gRPC server (`bb-treasury-gateway`; loopback 127.0.0.1:50053 by default)
+        {
+            let treasury_port: u16 = std::env::var("TREASURY_GRPC_PORT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(config.grpc_port + 2); // default: 50053 (relay + 2)
+            let treasury_bind_host = resolve_grpc_bind_host();
+            let treasury_api_key = std::env::var("BB_L1_API_KEY").unwrap_or_default();
+            if treasury_api_key.trim().is_empty() {
+                warn!("⚠️  BB_L1_API_KEY not set — TreasuryGatewayService will fail closed until configured");
+            }
+            let treasury_svc = treasury_gateway::BlackBookTreasuryGatewayService::new(
+                blockchain.clone(),
+                current_slot.clone(),
+                block_producer.clone(),
+                balance_event_tx.clone(),
+                burn_event_tx.clone(),
+                treasury_api_key,
+            );
+            tokio::spawn(async move {
+                let addr: std::net::SocketAddr = match format!("{}:{}", treasury_bind_host, treasury_port).parse() {
+                    Ok(a) => a,
+                    Err(e) => { error!("Invalid treasury gRPC address: {}", e); return; }
+                };
+                info!("🏛️  TreasuryGatewayService gRPC server starting on {}", addr);
+                if let Err(e) = tonic::transport::Server::builder()
+                    .add_service(treasury_svc.into_server())
+                    .serve(addr)
+                    .await
+                {
+                    error!("❌ TreasuryGatewayService gRPC server error: {}", e);
                 }
             });
         }
@@ -3612,100 +3943,16 @@ async fn main() {
     let account_metadata: Arc<dashmap::DashMap<String, AccountMetadata>> = Arc::new(dashmap::DashMap::new());
     info!("🛡️  Security initialized");
 
-    // 6. Sealevel Execution Loop (WRITER MODE ONLY — readers don't execute txs)
+    // 6. Transaction History Flush Loop (WRITER MODE ONLY — async Sealevel execution retired;
+    //    all token movements execute synchronously inside ACID ReDB write transactions)
     if config.mode == NodeMode::Writer {
-        let sealevel_bc = blockchain.clone();
-        let sealevel_sched = parallel_scheduler.clone();
-        let sealevel_gs = gulf_stream.clone();
-        let sealevel_ls = leader_schedule.clone();
-        let sealevel_slot = current_slot.clone();
-        let sealevel_fin = finality_tracker.clone();
-        let sealevel_bp = block_producer.clone();
-
+        let flush_bc = blockchain.clone();
         tokio::spawn(async move {
-            info!("⚡ Sealevel execution loop started");
+            info!("💾 Synchronous ACID tx-log flush loop started (100ms interval)");
             let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(POH_SLOT_DURATION_MS / 4));
             loop {
                 interval.tick().await;
-                let slot = sealevel_slot.load(Ordering::Relaxed);
-                let leader = { sealevel_ls.read().get_leader(slot) };
-                let pending = sealevel_gs.get_pending_by_priority(&leader, poh_blockchain::MAX_TXS_PER_BLOCK);
-                if pending.is_empty() {
-                    // Still flush HTTP-handler transaction logs (rollup locks, exits,
-                    // direct settlement payouts, swaps, deposits) to ReDB even when
-                    // no Gulf Stream transactions are queued.
-                    if let Err(e) = sealevel_bc.flush_tx_log_buffer() {
-                        warn!("⚠️  tx log flush failed: {}", e);
-                    }
-                    continue;
-                }
-
-                let batches = sealevel_sched.schedule_with_locks(pending);
-                for batch in batches {
-                    let results = sealevel_sched.execute_batch_with_locks(batch.clone());
-                    for (i, result) in results.iter().enumerate() {
-                        let tx = &batch[i];
-                        if result.success {
-                            let proto_tx = protocol::Transaction {
-                                hash: tx.id.clone(),
-                                from: tx.from.clone(),
-                                timestamp: chrono::Utc::now().timestamp() as u64,
-                                data: protocol::TxData::TransferBb {
-                                    to: tx.to.clone(),
-                                    // tx.amount is already lamports (u64)
-                                    amount: tx.amount,
-                                },
-                                signature: String::new(),
-                                signer_pubkey: String::new(),
-                            };
-                            sealevel_bp.record_executed_transaction(proto_tx);
-                            sealevel_fin.record_inclusion(&tx.id, slot);
-
-                            let r_tx_type = match tx.tx_type {
-                                runtime::core::TransactionType::Mint => crate::storage::TxType::Mint,
-                                runtime::core::TransactionType::Burn => crate::storage::TxType::Burn,
-                                runtime::core::TransactionType::BridgeLock => crate::storage::TxType::Lock,
-                                runtime::core::TransactionType::BridgeUnlock => crate::storage::TxType::Unlock,
-                                runtime::core::TransactionType::SwapUsdcForBb => crate::storage::TxType::SwapUsdcForBb,
-                                runtime::core::TransactionType::SwapBbForUsdc => crate::storage::TxType::SwapBbForUsdc,
-                                _ => crate::storage::TxType::Transfer,
-                            };
-                            // tx.amount is already lamports (u64) — no conversion needed
-                            let amount_lamports = tx.amount;
-                            let from_bal = sealevel_bc.get_balance_lamports(&tx.from);
-                            let tx_record = crate::storage::TransactionRecord::with_id(
-                                tx.id.clone(),
-                                r_tx_type,
-                                &tx.from,
-                                &tx.to,
-                                amount_lamports,
-                                tx.nonce,
-                                from_bal.saturating_add(amount_lamports),
-                                from_bal,
-                                sealevel_bc.get_balance_lamports(&tx.to),
-                                crate::storage::AuthType::Ed25519,
-                            );
-                            if let Err(e) = sealevel_bc.log_transaction(tx_record) {
-                                tracing::warn!("Failed to log sealevel transaction history {}: {}", tx.id, e);
-                            }
-                        } else {
-                            tracing::error!("❌ Sealevel Tx Failed ({}): {:?}", tx.id, result.error);
-                        }
-                    }
-                }
-                sealevel_gs.clear_leader_cache(&leader);
-                sealevel_sched.tune_batch_size();
-
-                // ACID-commit dirty SVM_ACCOUNTS to ReDB BEFORE flushing tx logs
-                // so ungraceful restarts can never desync balances from TX_HISTORY.
-                match sealevel_bc.svm_accounts.flush_block() {
-                    Ok(n) if n > 0 => tracing::debug!("💾 Flushed {} dirty SVM accounts to ReDB", n),
-                    Err(e) => tracing::error!("❌ CRITICAL: SVM account flush_block failed: {}", e),
-                    _ => {}
-                }
-
-                // Flush buffered transaction logs to ReDB in one ACID commit
-                match sealevel_bc.flush_tx_log_buffer() {
+                match flush_bc.flush_tx_log_buffer() {
                     Ok(n) if n > 0 => tracing::debug!("💾 Flushed {} tx log entries to ReDB", n),
                     Err(e) => warn!("⚠️  tx log flush failed: {}", e),
                     _ => {}
@@ -3736,7 +3983,7 @@ async fn main() {
             format!("{:x}", h.finalize())
         };
         let tick_listen: std::net::SocketAddr =
-            format!("0.0.0.0:{}", runtime::turbine::TURBINE_TICK_PORT)
+            format!("{}:{}", resolve_http_bind_host(), runtime::turbine::TURBINE_TICK_PORT)
                 .parse()
                 .expect("valid turbine listen addr");
         let tick_recv = runtime::turbine::TurbineTickReceiver::new(
@@ -3881,6 +4128,8 @@ async fn main() {
         } else {
             None
         },
+        treasury_signers,
+        burn_event_tx,
     };
 
     // Start custody watcher background task (if custody wallet is configured)
@@ -3898,27 +4147,34 @@ async fn main() {
         let db_path = std::env::var("REDB_PATH").unwrap_or_else(|_| "blockchain_data/blockchain.redb".to_string());
         let dest_path = format!("{}.bak", db_path);
         let app_state = state.clone();
-        
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60)); // 6 hours
-            // Skip the first immediate tick
-            interval.tick().await;
-            
-            loop {
-                interval.tick().await;
-                tracing::info!("Running scheduled ReDB background backup...");
-                match app_state.blockchain.backup_database(&dest_path) {
-                    Ok(size) => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        app_state.backup_last_at.store(now, Ordering::Relaxed);
-                        app_state.backup_last_size.store(size as u64, Ordering::Relaxed);
-                        tracing::info!("Background backup completed successfully ({} bytes) to {}", size, dest_path);
-                    }
-                    Err(e) => {
-                        tracing::error!("Background ReDB backup failed: {}", e);
+        spawn_supervised("l1_hot_backup", move || {
+            let st = app_state.clone();
+            let dst = dest_path.clone();
+            async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60)); // 6 hours
+                interval.tick().await; // skip immediate tick
+                loop {
+                    interval.tick().await;
+                    tracing::info!("Running scheduled ReDB background hot snapshot (spawn_blocking)...");
+                    let bc = st.blockchain.clone();
+                    let dest_for_task = dst.clone();
+                    let backup_res = tokio::task::spawn_blocking(move || bc.backup_database(&dest_for_task))
+                        .await
+                        .map_err(|e| format!("Backup task join error: {e}"))
+                        .and_then(|r| r);
+                    match backup_res {
+                        Ok(size) => {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            st.backup_last_at.store(now, Ordering::Relaxed);
+                            st.backup_last_size.store(size as u64, Ordering::Relaxed);
+                            tracing::info!("Background backup completed successfully ({} bytes) to {}", size, dst);
+                        }
+                        Err(e) => {
+                            tracing::error!("Background ReDB backup failed: {}", e);
+                        }
                     }
                 }
             }
@@ -4000,50 +4256,38 @@ async fn main() {
     // 9. Start WS Broadcaster
     spawn_account_notification_broadcaster(state.clone());
 
-    // 10. HTTP Server
+    // 10. Single HTTP Server (127.0.0.1:8080 by default — proxied locally by cloudflared;
+    //     sequencer/admin routes are loopback-only + 404 on any proxy header).
     let app = build_router(state.clone());
-    let addr: SocketAddr = format!("0.0.0.0:{}", config.http_port).parse()
-        .expect("Failed to parse HTTP listen address — check http_port config");
+    let http_bind_host = resolve_http_bind_host();
+    let grpc_banner_host = resolve_grpc_bind_host();
+    let addr: SocketAddr = format!("{}:{}", http_bind_host, config.http_port).parse()
+        .expect("Failed to parse HTTP listen address — check L1_BIND_HOST / http_port config");
 
     info!("");
-    info!("rocket Listening on http://{}", addr);
+    info!("rocket Listening on http://{} (loopback-locked; internal routes guarded by ConnectInfo + proxy-header 404)", addr);
     info!("");
     info!("📡 CORE ENDPOINTS:");
     info!("   GET  /health                    Health check");
     info!("   GET  /balance/{{address}}         Balance lookup");
     info!("   GET  /ledger                    Transaction history");
     info!("");
-    info!("⚡ SEALEVEL EXECUTION ENGINE (all transfers):");
-    info!("   POST /transfer/simple           Ed25519 signed → Gulf Stream → Sealevel");
-    info!("   POST /sealevel/submit           Ed25519 signed → Gulf Stream → Sealevel");
+    info!("⚡ SYNCHRONOUS ACID EXECUTION ENGINE (all transfers):");
+    info!("   POST /transfer/simple           Ed25519 signed → ACID ReDB + PoH receipt");
+    info!("   POST /sealevel/submit           410 Gone (retired async queue)");
     info!("   POST /faucet                    Faucet (Ed25519 verified, rate-limited)");
-    info!("");
-    info!("🕐 PoH / CONSENSUS:");
-    info!("   GET  /poh/status                PoH clock");
-    info!("   GET  /poh/block/latest          Latest block");
-    info!("   GET  /poh/block/:slot           Block by slot");
-    info!("   GET  /poh/tx/:tx_id/status      TX finality status");
-    info!("   GET  /consensus/tower           Tower BFT state");
-    info!("   GET  /turbine/status            Turbine shred status");
     info!("");
     info!("🏦 ATOMIC ROLLUP VAULT (L2 / L3 / L5):");
     info!("   POST /rollup/:id/lock_bb        Lock 1:1 $BB into rollup vault");
-    info!("   POST /rollup/:id/submit_root    Sequencer anchors cumulative Merkle root");
     info!("   POST /rollup/:id/exit           Withdraw proven delta from rollup vault");
+    info!("   [loopback-only] POST /rollup/:id/locks/:lock_id/consume, /submit_root, /settle_payouts");
     info!("");
     info!("💧 PROTOCOL-OWNED LIQUIDITY (POL SWAP):");
     info!("   POST /swap/bb-to-usdc           Atomic BB → wUSDT via swap_pool_pda");
     info!("   POST /swap/usdc-to-bb           Atomic wUSDT → BB via swap_pool_pda");
     info!("   GET  /swap/pool/balances        POL pool reserves & fee config");
     info!("");
-    info!("💵 wUSDT READ (write = admin only):");
-    info!("   GET  /usdc/balance/{{address}}    wUSDT balance");
-    info!("   GET  /usdc/supply               Total wUSDT supply");
-    info!("");
-    info!("🔐 ADMIN (unsafe_admin feature):");
-    info!("   POST /admin/mint /admin/burn /admin/dealer/settle /admin/seed_swap_pool are unregistered");
-    info!("");
-    info!("🌐 gRPC: 0.0.0.0:{}", config.grpc_port);
+    info!("🌐 gRPC: {}:{} (relay) / {}:{} (settlement)", grpc_banner_host, config.grpc_port, grpc_banner_host, config.grpc_port + 1);
     info!("");
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -4079,21 +4323,22 @@ async fn main() {
         let ticker_slot = rpc_current_slot.clone();
         let ticker_svm = Arc::clone(&rpc_svm);
         let ticker_poh = poh_service.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(POH_SLOT_DURATION_MS));
-            loop {
-                interval.tick().await;
-                // Read canonical slot from PoH clock (single source of truth)
-                let poh_slot = { ticker_poh.read().current_slot.load(Ordering::Relaxed) };
-                // Sync shared AtomicU64 from PoH clock
-                ticker_slot.store(poh_slot, Ordering::Relaxed);
-                // Advance the SVM blockhash queue so getLatestBlockhash always returns
-                // a fresh hash and sendTransaction doesn't reject "stale blockhash".
-                if let Ok(mut svm) = ticker_svm.lock() {
-                    let slot_hash_bytes: [u8; 32] = Sha256::digest(
-                        format!("BB_SLOT_{}", poh_slot).as_bytes()
-                    ).into();
-                    svm.advance_slot(poh_slot, Hash::new_from_array(slot_hash_bytes));
+        spawn_supervised("l1_slot_ticker", move || {
+            let t_slot = ticker_slot.clone();
+            let t_svm = Arc::clone(&ticker_svm);
+            let t_poh = ticker_poh.clone();
+            async move {
+                let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(POH_SLOT_DURATION_MS));
+                loop {
+                    interval.tick().await;
+                    let poh_slot = { t_poh.read().current_slot.load(Ordering::Relaxed) };
+                    t_slot.store(poh_slot, Ordering::Relaxed);
+                    if let Ok(mut svm) = t_svm.lock() {
+                        let slot_hash_bytes: [u8; 32] = Sha256::digest(
+                            format!("BB_SLOT_{}", poh_slot).as_bytes()
+                        ).into();
+                        svm.advance_slot(poh_slot, Hash::new_from_array(slot_hash_bytes));
+                    }
                 }
             }
         });
@@ -4104,10 +4349,11 @@ async fn main() {
             rpc.block_producer = Some(rpc_block_producer.clone());
             rpc
         };
-        let rpc_addr = format!("0.0.0.0:{}", config.rpc_port);
+        let rpc_bind_host = resolve_rpc_bind_host();
+        let rpc_addr = format!("{}:{}", rpc_bind_host, config.rpc_port);
         match start_rpc_server(rpc_impl, &rpc_addr).await {
             Ok(handle) => {
-                info!("🔌 Solana JSON-RPC on port 8899");
+                info!("🔌 Solana JSON-RPC bound on {}", rpc_addr);
                 tokio::spawn(async move { handle.stopped().await });
             }
             Err(e) => {
@@ -4116,74 +4362,67 @@ async fn main() {
         }
     }
 
-    // 12. Start TPU Service (UDP ingestion — high-throughput binary pipeline)
-    let tpu_port = 8003;
-    let tpu_addr: std::net::SocketAddr = format!("0.0.0.0:{}", tpu_port).parse()
-        .expect("Failed to parse TPU listen address");
-    let tpu_service = TpuService::new(
-        state.gulf_stream.clone(),
-        state.pipeline.clone(),
-        state.blockchain.clone(),
-        state.used_nonces.clone(),
-        state.poh.clone(),
-    );
-    tokio::spawn(async move {
-        tpu_service.run(tpu_addr).await;
-    });
+    // 12. UDP :8003 TPU Service intentionally disabled at startup (single canonical
+    //     synchronous ACID ReDB HTTP execution path).
+    info!("🔒 UDP :8003 TPU listener disabled (synchronous ACID HTTP execution only)");
 
-    // 13. Background housekeeping — nonce GC
+    // 13. Background housekeeping — nonce GC (in-memory DashMap + ReDB USED_NONCES)
     {
         let nonces = state.used_nonces.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-            loop {
-                interval.tick().await;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                // Prune nonces older than 5 minutes
-                let before = nonces.len();
-                let cutoff = now.saturating_sub(300);
-                nonces.retain(|_, &mut ts| ts > cutoff);
-                let pruned = before.saturating_sub(nonces.len());
-                if pruned > 0 {
-                    tracing::info!(
-                        "🧹 Housekeeping: pruned {} stale nonces (active={})",
-                        pruned, nonces.len()
-                    );
+        let blockchain_for_nonce_gc = state.blockchain.clone();
+        spawn_supervised("l1_nonce_gc", move || {
+            let n_map = nonces.clone();
+            let bc = blockchain_for_nonce_gc.clone();
+            async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    interval.tick().await;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let before = n_map.len();
+                    let cutoff = now.saturating_sub(300);
+                    n_map.retain(|_, &mut ts| ts > cutoff);
+                    let _ = bc.prune_expired_nonces(cutoff);
+                    let pruned = before.saturating_sub(n_map.len());
+                    if pruned > 0 {
+                        tracing::info!(
+                            "🧹 Housekeeping: pruned {} stale nonces (active={})",
+                            pruned, n_map.len()
+                        );
+                    }
                 }
             }
         });
     }
 
     // 14. Nightly 90-day data pruning — keeps the chain lean and transparent
-    //     Blocks and transactions older than 90 days are permanently removed.
-    //     Runs once every 24 hours; the first run is offset by 1 hour to avoid
-    //     startup contention.
     {
         const RETENTION_SECS: u64 = 90 * 24 * 3600; // 90 days
         let blockchain_for_prune = state.blockchain.clone();
-        tokio::spawn(async move {
-            // Wait 1 hour before first prune so startup IO settles
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
-            loop {
-                interval.tick().await;
-                match blockchain_for_prune.prune_old_data(RETENTION_SECS) {
-                    Ok((blocks, txs)) => {
-                        if blocks > 0 || txs > 0 {
-                            tracing::info!(
-                                "🗑️  90-day prune: removed {} blocks, {} transactions from ReDB",
-                                blocks, txs
-                            );
+        spawn_supervised("l1_data_pruner", move || {
+            let bc = blockchain_for_prune.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+                loop {
+                    interval.tick().await;
+                    match bc.prune_old_data(RETENTION_SECS) {
+                        Ok((blocks, txs)) => {
+                            if blocks > 0 || txs > 0 {
+                                tracing::info!(
+                                    "🗑️  90-day prune: removed {} blocks, {} transactions from ReDB",
+                                    blocks, txs
+                                );
+                            }
                         }
+                        Err(e) => tracing::warn!("⚠️  90-day prune failed: {}", e),
                     }
-                    Err(e) => tracing::warn!("⚠️  90-day prune failed: {}", e),
                 }
             }
         });
-        info!("🗓️  90-day data retention pruner scheduled (runs nightly)");
+        info!("🗓️  90-day data retention pruner scheduled (runs nightly, supervised)");
     }
 
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -4204,15 +4443,23 @@ async fn main() {
     let next_leader = leader_schedule.read().nominate_next_writer(slot);
     warn!("👑 Nominated next leader for handoff: {}", next_leader);
 
-    // 1. Flush dirty SVM accounts to ReDB (ACID commit)
+    // 1. Flush buffered transaction history + dirty SVM accounts to ReDB (ACID commit)
+    match state.blockchain.flush_tx_log_buffer() {
+        Ok(n) if n > 0 => info!("✅ Flushed {} buffered transaction log(s) to ReDB", n),
+        Err(e) => error!("❌ Transaction log flush failed: {}", e),
+        _ => {}
+    }
     match rpc_svm_accounts.flush_block() {
         Ok(n) => info!("✅ SVM accounts flushed to ReDB ({} accounts)", n),
         Err(e) => error!("❌ SVM flush failed: {:?}", e),
     }
 
-    // 2. Produce final PoH block to seal the chain
+    // 2. Produce final PoH block if in-flight receipts exist, and persist exact chain_tip
     let flushed_txs = rpc_block_producer.flush_final_block();
     info!("✅ Final block produced ({} txs flushed)", flushed_txs);
+    if let Some(latest_blk) = rpc_block_producer.get_latest_block() {
+        let _ = state.blockchain.save_chain_tip(latest_blk.slot, &latest_blk.hash, latest_blk.timestamp);
+    }
 
     // 3. Flush again after final block (catches any new dirty accounts)
     match rpc_svm_accounts.flush_block() {
@@ -4221,5 +4468,138 @@ async fn main() {
     }
 
     info!("👋 BlackBook L1 shutdown complete");
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn sealevel_submit_returns_410_gone_without_touching_queues() {
+        // 1. Direct handler check
+        let (status, Json(body)) = gulf_stream_submit_handler().await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(
+            body.get("error").and_then(|v| v.as_str()),
+            Some("Deprecated: use synchronous signed ACID endpoints")
+        );
+
+        // 2. Full Axum HTTP route check (`POST /sealevel/submit`)
+        let router = Router::new().route("/sealevel/submit", post(gulf_stream_submit_handler));
+        let req = HttpRequest::builder()
+            .method("POST")
+            .uri("/sealevel/submit")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"from":"alice","to":"bob","amount":10.0}"#))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::GONE);
+        let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["error"],
+            "Deprecated: use synchronous signed ACID endpoints"
+        );
+    }
+
+    #[test]
+    fn listener_bind_hosts_default_to_loopback_and_honor_env_overrides() {
+        assert_eq!(resolve_bind_host_with(None, None), "127.0.0.1");
+        assert_eq!(resolve_bind_host_with(Some(""), None), "127.0.0.1");
+        assert_eq!(resolve_bind_host_with(None, Some("0.0.0.0")), "0.0.0.0");
+        assert_eq!(
+            resolve_bind_host_with(Some("10.0.0.5"), Some("0.0.0.0")),
+            "10.0.0.5"
+        );
+        // Internal listener never inherits a public bind host unless explicitly configured
+        assert_eq!(resolve_bind_host_with(Some("100.64.0.10"), None), "100.64.0.10");
+    }
+
+    #[tokio::test]
+    async fn internal_peer_guard_requires_loopback_and_404s_proxy_headers() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let guarded = Router::new()
+            .route("/transfer/simple", post(|| async { StatusCode::OK }))
+            .route("/rollup/:rollup_id/locks/:lock_id/consume", post(|| async { StatusCode::OK }))
+            .route("/rollup/:rollup_id/submit_root", post(|| async { StatusCode::OK }))
+            .route("/rollup/:rollup_id/settle_payouts", post(|| async { StatusCode::OK }))
+            .route("/admin/backup", post(|| async { StatusCode::OK }))
+            .route_layer(axum::middleware::from_fn(require_internal_peer));
+
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50123);
+        let lan_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 50123);
+        let pub_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 50123);
+
+        for path in [
+            "/transfer/simple",
+            "/rollup/L2/locks/abc/consume",
+            "/rollup/L2/submit_root",
+            "/rollup/L2/settle_payouts",
+            "/admin/backup",
+        ] {
+            // 1. Direct loopback (no proxy headers) -> passes middleware (200 OK)
+            let mut ok_req = HttpRequest::builder().method("POST").uri(path).body(Body::empty()).unwrap();
+            ok_req.extensions_mut().insert(axum::extract::ConnectInfo(loopback));
+            assert_eq!(guarded.clone().oneshot(ok_req).await.unwrap().status(), StatusCode::OK);
+
+            // 2. Non-loopback peer WITHOUT proxy headers -> 404 Not Found
+            for remote in [lan_peer, pub_peer] {
+                let mut req = HttpRequest::builder().method("POST").uri(path).body(Body::empty()).unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(remote));
+                assert_eq!(guarded.clone().oneshot(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+            }
+
+            // 3. Loopback peer carrying ANY proxy header -> 404 Not Found
+            for (hdr, val) in [
+                ("cf-connecting-ip", "203.0.113.10"),
+                ("x-forwarded-for", "203.0.113.10"),
+                ("x-real-ip", "203.0.113.10"),
+                ("forwarded", "for=203.0.113.10"),
+                ("true-client-ip", "203.0.113.10"),
+            ] {
+                let mut req = HttpRequest::builder().method("POST").uri(path).header(hdr, val).body(Body::empty()).unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(loopback));
+                assert_eq!(
+                    guarded.clone().oneshot(req).await.unwrap().status(),
+                    StatusCode::NOT_FOUND,
+                    "header {hdr} on {path} must return 404"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn catch_panic_layer_returns_clean_503_and_supervisor_restarts_panicked_task() {
+        async fn boom_handler() -> StatusCode {
+            panic!("simulated handler panic")
+        }
+        let router = Router::new()
+            .route("/boom", get(boom_handler))
+            .layer(tower_http::catch_panic::CatchPanicLayer::custom(l1_panic_response));
+
+        let resp = router
+            .oneshot(HttpRequest::builder().uri("/boom").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+
+        let runs = Arc::new(AtomicU64::new(0));
+        let runs_c = Arc::clone(&runs);
+        spawn_supervised("test_supervisor", move || {
+            let r = Arc::clone(&runs_c);
+            async move {
+                if r.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("first run panics");
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "supervisor must restart task after panic");
+    }
 }
 

@@ -80,10 +80,15 @@ impl TurbineTickService {
         Self { tick_rx, registry, signing_key }
     }
 
-    /// Run the broadcaster.  Binds UDP on `0.0.0.0:TURBINE_TICK_PORT`.
+    /// Run the broadcaster. Binds UDP on `{L1_BIND_HOST|127.0.0.1}:TURBINE_TICK_PORT`.
     /// Long-running async task — spawn with `tokio::spawn`.
     pub async fn run(mut self) {
-        let bind_addr: SocketAddr = format!("0.0.0.0:{}", TURBINE_TICK_PORT)
+        let host = std::env::var("L1_BIND_HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let bind_addr: SocketAddr = format!("{}:{}", host, TURBINE_TICK_PORT)
             .parse()
             .expect("valid turbine tick bind addr");
 

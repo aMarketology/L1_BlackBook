@@ -1,70 +1,64 @@
 # Merkle Leaves & Proofs
 
-This is the **canonical** encoding spec for state roots anchored on L1 and the
-exit proofs that release assets. Source: `src/contracts/rollup/mod.rs` and
-`sequencer/shared/src/merkle.ts`.
+This is the **canonical** encoding spec for cumulative state roots anchored on L1 (`POST /rollup/:id/submit_root`) and the proofs verified by both `POST /rollup/:id/settle_payouts` and `POST /rollup/:id/exit`.
+Source: `L1_BlackBook/src/contracts/rollup/mod.rs` and `L2_BlackBook/src/handlers.rs`.
 
-> **The L1 verifier is the authority.** A proof that does not match this exact
-> byte layout will fail exit verification regardless of what a client library
-> produced.
+> **The L1 verifier is the authority.** A proof that does not match this exact Borsh byte layout will fail verification on L1.
 
 ---
 
-## Leaf encoding: Borsh
+## Leaf Encoding: Borsh + SHA-256
 
-Leaves are **Borsh-serialized** structs, then SHA-256'd. Borsh gives a single
-deterministic byte layout across languages:
+Leaves are **Borsh-serialized** structs hashed with SHA-256 into a 64-character lowercase hex digest:
 
 | Type | Encoding |
 |------|----------|
-| `String` / `&str` | `u32_LE(len)` \|\| utf8 bytes |
+| `String` / `&str` | `u32_LE(len)` \|\| UTF-8 bytes |
 | `[u8; 32]` | 32 raw bytes (no length prefix) |
 | `u64` | 8 bytes little-endian |
 
-### BB balance leaf
+### BB Cumulative Claim Leaf
 
 ```rust
-struct BbClaimLeaf {
-    rollup_id: str,   // "L2" | "L3" | "L5"
-    token:     str,   // always "BB"
-    address:   [u8;32], // 32-byte Ed25519 pubkey (bs58-decoded wallet address)
-    lamports:  u64,   // balance in $BB lamports (1 BB = 100_000)
+struct BbClaimLeaf<'a> {
+    rollup_id: &'a str,   // "L2" | "L3" | "L5"
+    token:     &'a str,   // always "BB"
+    address:   [u8; 32],  // 32-byte Ed25519 pubkey (bs58-decoded wallet address)
+    lamports:  u64,       // cumulative lifetime exit balance in $BB lamports (1 BB = 100_000)
 }
-leaf_hash = SHA-256( borsh(BbClaimLeaf) )
+// leaf_hash = hex(SHA-256(borsh(BbClaimLeaf)))
 ```
 
-Field order matters. The byte layout is:
+Exact 50-byte layout for `"L2"` + `"BB"`:
 
-```
-[u32_LE len("L2")] "L2"
-[u32_LE 2] "BB"
-[32 bytes address]
-[8 bytes lamports LE]
+```text
+[02 00 00 00] "L2"                (6 bytes)
+[02 00 00 00] "BB"                (6 bytes)
+[32 raw pubkey bytes]             (32 bytes)
+[8-byte little-endian u64]        (8 bytes)
 ```
 
-### NFT ownership leaf
+### NFT Ownership Leaf
 
 ```rust
-struct NftClaimLeaf {
-    rollup_id:     str,   // "L2" | "L3" | "L5"
-    token:         str,   // always "NFT"
-    collection_id: str,
-    token_id:      str,   // ⚠ string, NOT integer — see Pitfalls
-    owner:         [u8;32],
-    metadata_hash: str,   // SHA-256 hex of metadata JSON (64 ASCII chars)
+struct NftClaimLeaf<'a> {
+    rollup_id:     &'a str, // "L2" | "L3" | "L5"
+    token:         &'a str, // always "NFT"
+    collection_id: &'a str,
+    token_id:      &'a str, // Borsh UTF-8 string (NOT u64)
+    owner:         [u8; 32],
+    metadata_hash: &'a str, // 64-char lowercase hex SHA-256 of metadata JSON
 }
-leaf_hash = SHA-256( borsh(NftClaimLeaf) )
+// leaf_hash = hex(SHA-256(borsh(NftClaimLeaf)))
 ```
 
 ---
 
-## Merkle tree construction
+## Merkle Tree Construction
 
-- **Sibling combine** (sorted pair): `hash_pair(a, b) = SHA-256( min(a,b) || max(a,b) )`
-  where `a` and `b` are 64-char lowercase **hex** strings, concatenated as ASCII,
-  then SHA-256'd.
-- Leaf digests are 64-char hex strings; the tree is built over these hex
-  strings, not raw bytes.
+- Leaves on L2 are sorted deterministically by wallet address (`BTreeMap` / lexicographic base58 order) over `LIFETIME_EXITS_TABLE`.
+- **Odd layer rule:** when a tree layer has an odd number of nodes, the trailing node is promoted unchanged to the next layer (never duplicated with itself). Single-leaf trees therefore have `proof_siblings = []` and `root == leaf_hash`.
+- **Internal node combine (`hash_pair`):** sorted-pair SHA-256 over the 64-char lowercase ASCII hex strings:
 
 ```rust
 fn hash_pair(a: &str, b: &str) -> String {
@@ -73,48 +67,19 @@ fn hash_pair(a: &str, b: &str) -> String {
 }
 ```
 
-The sorted pair makes combination deterministic regardless of sibling order.
-
 ---
 
-## Proof verification (exit path)
+## Cumulative Watermark Verification (`atomic_rollup_bb_exit`)
 
-`verify_merkle_proof` walks from the leaf hash to the root:
+Every anchored L2 root is a **cumulative lifetime exit snapshot**, never a per-batch delta:
 
-```rust
-current = leaf_hash
-for (i, sibling) in siblings:
-    if is_right[i]: current = hash_pair(current, sibling)
-    else:           current = hash_pair(sibling, current)
-return current   // must equal the anchored root
-```
+1. **Monotonicity Guard on L2:** Before anchoring a new batch, `verify_cumulative_snapshot_monotonic` checks `LIFETIME_EXITS_TABLE` against `STATE_TABLE["last_anchored_lifetime_exits"]` and aborts if any previously anchored wallet is missing or has a smaller lamport value.
+2. **Delta Payout on L1:** `atomic_rollup_bb_exit` (`src/storage/mod.rs`) opens a single ReDB write transaction and reads `ROLLUP_CONSUMED_EXITS`:
+   ```text
+   BB watermark key:  SHA-256("{rollup_id}:BB:{address_lowercase}") -> already_withdrawn (u64)
+   NFT seal key:      SHA-256("{rollup_id}:NFT:{collection_id}:{token_id}") -> 1u64
+   ```
+3. If `proven_lamports <= already_withdrawn`, L1 returns `409 Conflict` (`already_withdrawn`).
+4. Otherwise L1 transfers `withdrawable = proven_lamports - already_withdrawn` from the Rollup Vault PDA (`3Qr2fpeQd6mzJhuLeC1dFJnkrfxQ6u318ARd9rYUtLAW`) to `address` and updates the watermark to `proven_lamports` in the same ReDB write transaction.
 
-The exit request supplies the leaf hash inputs (address, lamports or NFT
-fields), the sibling list, and the `is_right` direction flags. L1 recomputes
-the leaf, walks the proof, and compares against the root anchored by
-`submit_root` for that `batch_id`.
-
-## Exit key / double-spend seal
-
-After a successful exit, L1 writes a permanent seal:
-
-```
-BB:   SHA-256("{rollup_id}:BB:{address_lowercase}")
-NFT:  SHA-256("{rollup_id}:NFT:{collection_id}:{token_id}")
-```
-
-Any later attempt with the same proof hits `409 Conflict` before state changes.
-
-## Reference implementation
-
-The TypeScript reference is `sequencer/shared/src/merkle.ts`
-(`serializeBbLeaf`, `serializeNftLeaf`, `hashPair`). The Rust verifier is
-`src/contracts/rollup/mod.rs` (`bb_leaf_hash`, `nft_leaf_hash`,
-`verify_merkle_proof`).
-
-> **⚠ Known discrepancy** — the TypeScript `merkle.ts` serializes NFT
-> `tokenId` as `u64` (8-byte LE), but the Rust `NftClaimLeaf.token_id` is a
-> `&str`. These produce **different bytes** for any token_id that is not purely
-> numeric, and even for numeric IDs the `u64`-vs-string layout differs. NFT exit
-> proofs built from the current TS code can fail L1 verification. See
-> [Pitfalls](pitfalls.md#nft-token-id-type-mismatch).
+Because both sequencer-pushed `POST /rollup/L2/settle_payouts` and user-signed `POST /rollup/L2/exit` execute `atomic_rollup_bb_exit` against this single watermark, a payout can never be claimed twice across batches or endpoints.

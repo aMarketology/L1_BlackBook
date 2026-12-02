@@ -109,16 +109,7 @@ pub async fn submit_pending_root_handler(
         })));
     }
 
-    // ── Nonce replay protection ──────────────────────────────────────────────
-    let nonce_key = format!("oracle_submit:{}:{}", req.public_key, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
-        dashmap::mapref::entry::Entry::Occupied(_) => {
-            return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "Duplicate nonce" })));
-        }
-        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(req.timestamp); }
-    }
-
-    // ── Ed25519 signature verification ──────────────────────────────────────
+    // ── Ed25519 signature verification (BEFORE consuming nonce) ──────────────
     let pk_bytes = match hex::decode(&req.public_key) {
         Ok(b) if b.len() == 32 => b,
         _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "public_key must be 64 hex chars (32 bytes)"}))),
@@ -139,6 +130,18 @@ pub async fn submit_pending_root_handler(
         req.batch_id, req.timestamp, req.nonce);
     if vk.verify(message.as_bytes(), &sig).is_err() {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Invalid signature"})));
+    }
+
+    // ── Nonce replay protection (persisted to ReDB) ──────────────────────────
+    let nonce_key = format!("oracle_submit:{}:{}", req.public_key, req.nonce);
+    match state.used_nonces.entry(nonce_key.clone()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "Duplicate nonce" })));
+        }
+        dashmap::mapref::entry::Entry::Vacant(e) => {
+            e.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
+        }
     }
 
     // ── Decode Merkle root ───────────────────────────────────────────────────
@@ -444,13 +447,16 @@ pub async fn oracle_dispute_handler(
 
     // ── Nonce replay protection ──────────────────────────────────────────────
     let nonce_key = format!("oracle_dispute:{}:{}", wallet, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
+    match state.used_nonces.entry(nonce_key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(_) => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({
                 "error": "Nonce already used"
             })));
         }
-        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(req.timestamp); }
+        dashmap::mapref::entry::Entry::Vacant(e) => {
+            e.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
+        }
     }
 
     // ── Rate limiting ────────────────────────────────────────────────────────
@@ -617,11 +623,14 @@ pub async fn oracle_vote_handler(
 
     // ── Nonce replay protection ──────────────────────────────────────────────
     let nonce_key = format!("oracle_vote:{}:{}", wallet, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
+    match state.used_nonces.entry(nonce_key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(_) => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "Nonce already used"})));
         }
-        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(req.timestamp); }
+        dashmap::mapref::entry::Entry::Vacant(e) => {
+            e.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
+        }
     }
 
     // ── Load pending root ────────────────────────────────────────────────────

@@ -154,7 +154,7 @@ pub async fn deposit_request_handler(
 
     // ── REPLAY PROTECTION (nonce) ─────────────────────────────────────────
     let nonce_key = format!("deposit_request:{}:{}", req.wallet_address, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
+    match state.used_nonces.entry(nonce_key.clone()) {
         dashmap::mapref::entry::Entry::Occupied(_) => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({
                 "error": "Nonce already used — possible replay attack"
@@ -162,6 +162,7 @@ pub async fn deposit_request_handler(
         }
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
         }
     }
 
@@ -521,16 +522,7 @@ pub async fn deposit_claim_handler(
         })));
     }
 
-    // ── Nonce / replay protection ─────────────────────────────────────────
-    let nonce_key = format!("deposit_claim:{}:{}", req.wallet_address, req.nonce);
-    match state.used_nonces.entry(nonce_key) {
-        dashmap::mapref::entry::Entry::Occupied(_) => {
-            return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "Nonce already used" })));
-        }
-        dashmap::mapref::entry::Entry::Vacant(v) => { v.insert(now); }
-    }
-
-    // ── Look up the unattributed deposit ──────────────────────────────────
+    // ── Look up the unattributed deposit & verify sender binding BEFORE consuming nonce ──
     let record = match state.blockchain.get_unattributed_deposit(&req.external_tx_hash) {
         Ok(Some(r)) => r,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(serde_json::json!({
@@ -544,6 +536,27 @@ pub async fn deposit_claim_handler(
             "error": "This deposit has already been claimed.",
             "claimed_by": record.claimed_by,
         })));
+    }
+
+    match record.sender_address.as_deref() {
+        Some(sender) if sender == req.wallet_address => {}
+        _ => {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+                "error": "Unattributed deposit can only be claimed by the original on-chain sender wallet"
+            })));
+        }
+    }
+
+    // ── Nonce / replay protection ─────────────────────────────────────────
+    let nonce_key = format!("deposit_claim:{}:{}", req.wallet_address, req.nonce);
+    match state.used_nonces.entry(nonce_key.clone()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "Nonce already used" })));
+        }
+        dashmap::mapref::entry::Entry::Vacant(v) => {
+            v.insert(now);
+            let _ = state.blockchain.record_used_nonce(&nonce_key, now);
+        }
     }
 
     // ── Single-txn atomic claim + BB credit + processed seal ──────────────
@@ -568,6 +581,40 @@ pub async fn deposit_claim_handler(
     };
 
     let new_balance = new_balance_lamports as f64 / crate::svm::LAMPORTS_PER_BB as f64;
+
+    // ── RECORD IN POH BLOCK (append-only receipt + SubscribeBalances notify) ──
+    {
+        use crate::protocol::Transaction as ProtoTx;
+        use crate::protocol::TxData;
+        let tx = ProtoTx {
+            hash: mint_tx_id.clone(),
+            from: req.wallet_address.clone(),
+            timestamp: now,
+            data: TxData::DepositUsdt {
+                usdt_amount: record.amount_micro_stablecoin,
+                external_tx_hash: Some(req.external_tx_hash.clone()),
+            },
+            signature: req.signature.clone(),
+            signer_pubkey: req.public_key.clone(),
+        };
+        state.block_producer.record_executed_transaction(tx);
+    }
+
+    let tx_record = crate::storage::TransactionRecord::with_id(
+        mint_tx_id.clone(),
+        crate::storage::TxType::BridgeIn,
+        "DEPOSIT_GATEWAY",
+        &req.wallet_address,
+        record.amount_micro_stablecoin,
+        0,
+        0u64,
+        0u64,
+        new_balance_lamports,
+        crate::storage::AuthType::Ed25519,
+    );
+    if let Err(e) = state.blockchain.log_transaction(tx_record) {
+        tracing::warn!("⚠️ Failed to log transaction receipt for deposit claim: {}", e);
+    }
 
     tracing::info!("✅ CLAIM: {:.6} {} → {:.5} BB → {} (tx: {})",
         record.amount_micro_stablecoin as f64 / crate::svm::USDC_UNIT as f64,

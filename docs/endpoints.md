@@ -79,22 +79,17 @@ gated behind `--features unsafe_admin`.
 |--------|------|------|---------|
 | POST | `/sealevel/submit` | Ed25519 | Submit tx → Gulf Stream → Sealevel parallel execution |
 
-## Swap BB ↔ wUSDT
+## Swap BB ↔ wUSDT (Protocol-Owned Liquidity)
 
-| Method | Path | Auth | Signed message |
-|--------|------|------|----------------|
-| POST | `/swap/bb-to-usdc` | Ed25519 | `SWAP_BB_USDC:{wallet}:{bb_amount}:{ts}:{nonce}` |
-| POST | `/swap/usdc-to-bb` | Ed25519 | `SWAP_USDC_BB:{wallet}:{usdc_amount}:{ts}:{nonce}` |
-| GET | `/swap/pool/balances` | — | BB + wUSDT reserves |
+| Method | Path | Auth | Signed message / Purpose |
+|--------|------|------|--------------------------|
+| POST | `/swap/bb-to-usdc` | Ed25519 | `SWAP_BB_USDC:{wallet}:{bb_amount}:{ts}:{nonce}` (30 bps closed-loop fee retained in POL pool) |
+| POST | `/swap/usdc-to-bb` | Ed25519 | `SWAP_USDC_BB:{wallet}:{usdc_amount}:{ts}:{nonce}` (30 bps closed-loop fee retained in POL pool) |
+| GET | `/swap/pool/balances` | — | BB + wUSDT reserves + active `fee_bps` (default `30` = `0.30%`) |
 
-## Global Escrow (L2 settlement)
+## Legacy Global Escrow *(RETIRED — Replaced by Universal Rollup Hub)*
 
-| Method | Path | Auth | Signed message |
-|--------|------|------|----------------|
-| POST | `/escrow/deposit` | Ed25519 | `ESCROW_DEPOSIT:{wallet}:{amount_lamports}:{ts}:{nonce}` |
-| POST | `/escrow/submit-state-root` | L2 Sequencer | Binary: `market_id || l2_block_number.to_le_bytes(8) || root[32]` |
-| POST | `/escrow/withdraw` | Ed25519 + proof | `ESCROW_WITHDRAW:{market_id}:{wallet}:{amount_lamports}:{ts}:{nonce}` |
-| GET | `/escrow/status`, `/escrow/market/:id`, `/escrow/contest/:id` | — | State overview |
+> All legacy `/escrow/*` HTTP endpoints and per-contest gRPC escrow RPCs (`InitContestReserve`, `SubmitMerkleRoot`, `GetContestStatus`, `DistributePayouts`) are **retired**. Use `/rollup/L2/*` and `GET /da/L2/pool`.
 
 ## Deposit Gateway (bridge-in)
 
@@ -144,13 +139,16 @@ gated behind `--features unsafe_admin`.
 
 See [Rollup Hub Integration](rollup-hub.md) for the full lifecycle.
 
-| Method | Path | Auth | Signed message |
-|--------|------|------|----------------|
+| Method | Path | Auth | Signed message / Purpose |
+|--------|------|------|--------------------------|
 | POST | `/rollup/:id/lock_bb` | Ed25519 | `ROLLUP_LOCK_BB:{id}:{wallet}:{bb_lamports}:{symbol_hint}:{ts}:{nonce}` |
-| GET | `/rollup/:id/locks/:lock_id` | — | Fetch lock record |
+| GET | `/rollup/:id/locks/:lock_id` | — | Fetch lock record (`consumed`, `bb_lamports`, `creator_address`) |
+| GET | `/rollup/:id/locks/creator/:address` | — | List locks created by a wallet |
 | POST | `/rollup/:id/locks/:lock_id/consume` | Sequencer | `CONSUME_LOCK:{id}:{lock_id}:{ts}` |
 | POST | `/rollup/:id/submit_root` | Sequencer | `ROLLUP_SUBMIT_ROOT:{id}:{batch_id}:{merkle_root_hex}:{ts}` |
-| GET | `/rollup/:id/roots/:batch_id` | — | Anchored root |
+| GET | `/rollup/:id/roots/latest` | — | Latest anchored `batch_id` + `merkle_root` |
+| GET | `/rollup/:id/roots/:batch_id` | — | Anchored root for `batch_id` |
+| POST | `/rollup/:id/settle_payouts` | Sequencer | `ROLLUP_SETTLE_PAYOUTS:{id}:{batch_id}:{payout_count}:{ts}` (0-tick direct L1 winner payouts) |
 | POST | `/rollup/:id/exit` | Ed25519 + proof | `ROLLUP_EXIT:{id}:{asset_type}:{address}:{batch_id}:{ts}:{nonce}` |
 
 ## DA Settlement Layer
@@ -188,6 +186,6 @@ request body must include `dealer_signature`, `timestamp`, and `nonce`.
 |-----------|---------|----------|-------|
 | UDP TPU | `:8003` | bincode | 8 workers. `TpuPacket.amount` is **u64 lamports** (not BB float) |
 | gRPC relay | `:50051` | protobuf | `GetBalance`, `SoftLock`, `SettleBet`, `BatchSettle`, `SubscribeBlocks` |
-| gRPC settlement | `:50052` | protobuf | Dealer settlement stream |
+| gRPC telemetry | `:50052` | protobuf | `SubscribeBalances`, `GetBalance`, `SyncBridge` (legacy escrow RPCs retired) |
 | WebSocket | `:8080/ws` | JSON | Balance subscriptions + block events |
 | Solana JSON-RPC | `:8899` | JSON-RPC | `getHealth`, `getBalance`, … |
